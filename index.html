@@ -223,6 +223,11 @@ button.active { background: #cc8800; color: #080600; border-color: #cc8800; }
     </div>
   </div>
 
+  <div class="cg" id="g-shadows" style="display:none">
+    <div class="lbl">SHADOWS</div>
+    <button id="b-shadows" class="active" onclick="toggleShadows()">ON</button>
+  </div>
+
   <div class="cg">
     <div class="lbl">&nbsp;</div>
     <button id="b-grid" onclick="toggleGrid()">GRID</button>
@@ -238,7 +243,7 @@ button.active { background: #cc8800; color: #080600; border-color: #cc8800; }
   <div id="hints">
     <div>drag to rotate &nbsp;·&nbsp; scroll to zoom &nbsp;·&nbsp; shift+scroll FOV</div>
     <div>↑↓←→ pitch/yaw &nbsp;·&nbsp; Q/E roll &nbsp;·&nbsp; SPACE auto &nbsp;·&nbsp; +/− fov &nbsp;·&nbsp; [/] cubes·lobes &nbsp;·&nbsp; ,/. twist &nbsp;·&nbsp; G grid &nbsp;·&nbsp; N new curve &nbsp;·&nbsp; R reset</div>
-    <div>L lighting &nbsp;·&nbsp; WASD or shift+drag move light &nbsp;·&nbsp; Z/X light near/far</div>
+    <div>L lighting &nbsp;·&nbsp; WASD or shift+drag move light &nbsp;·&nbsp; Z/X light near/far &nbsp;·&nbsp; H cast shadows</div>
   </div>
   <div id="m-hints">drag to rotate &nbsp;·&nbsp; pinch to zoom</div>
 </div>
@@ -1190,7 +1195,7 @@ const MESH = {
 const SHADOW_SIZE = 2048, LIGHT_STEP = 0.04, LIGHT_MIN = 1.2, LIGHT_MAX = 6;
 const LIGHT_HOME = [-1.2, 0.75, -0.5], BULB_R = 0.06;
 const gcv = document.getElementById('gl');
-let gl = null, lit = false;
+let gl = null, lit = false, castShadows = true;
 let lightPos = LIGHT_HOME.slice(), lightAxis = null, lightDir = 0;
 let glMain, glShadow, glVao, glVbo, glShadowTex, glShadowFb;
 let glBulbVao, glBulbCount = 0;
@@ -1222,6 +1227,7 @@ uniform vec3 uLProj;         // shadow camera: tan of half-angle, near, far
 uniform float uLRad;         // the shape's bounding radius
 uniform vec3 uCam;
 uniform float uDouble;
+uniform float uCast;         // 0 turns cast shadows off: only form shading
 uniform vec4 uBulb;
 uniform sampler2DShadow uShadow;
 out vec4 outColor;
@@ -1254,7 +1260,7 @@ void main() {
   // Inverse-square fall-off, scaled so the shape's centre gets full light.
   float fall = min(2.5, dot(uLPos, uLPos) / (dist*dist));
   float ndl = max(dot(n, L), 0.0);
-  float vis = ndl > 0.0 ? lightVisible(vW, n, ndl) : 0.0;
+  float vis = ndl > 0.0 ? (uCast > 0.5 ? lightVisible(vW, n, ndl) : 1.0) : 0.0;
   vec3 h = normalize(L + v);
   float spec = pow(max(dot(n, h), 0.0), 32.0) * 0.12 * vis * smoothstep(0.0, 0.1, ndl);
   // Reflected light: some from the table below, some from walls opposite the
@@ -1406,14 +1412,16 @@ function renderLit() {
   gl.bindVertexArray(glVao);
   gl.enable(gl.DEPTH_TEST);
 
-  // Pass 1: depth as seen from the light.
-  gl.bindFramebuffer(gl.FRAMEBUFFER, glShadowFb);
-  gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
-  gl.clear(gl.DEPTH_BUFFER_BIT);
-  gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1.5, 3);
-  gl.useProgram(glShadow); setLight(glShadow);
-  gl.drawArrays(gl.TRIANGLES, 0, meshCount);
-  gl.disable(gl.POLYGON_OFFSET_FILL);
+  // Pass 1: depth as seen from the light (skipped when cast shadows are off).
+  if (castShadows) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, glShadowFb);
+    gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1.5, 3);
+    gl.useProgram(glShadow); setLight(glShadow);
+    gl.drawArrays(gl.TRIANGLES, 0, meshCount);
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+  }
 
   // Pass 2: the view.
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -1430,6 +1438,7 @@ function renderLit() {
   gl.uniform1f(glMain.u.uDouble, shape==='ribbon' ? 1 : 0);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, glShadowTex);
   gl.uniform1i(glMain.u.uShadow, 0);
+  gl.uniform1f(glMain.u.uCast, castShadows ? 1 : 0);
   gl.uniform4f(glMain.u.uBulb, 0, 0, 0, 0);
   gl.drawArrays(gl.TRIANGLES, 0, meshCount);
 
@@ -1616,6 +1625,10 @@ function startMan(axis,dir) { manAxis=axis; manDir=dir; }
 function startLight(axis,dir) { lightAxis=axis; lightDir=dir; }
 function stopLight()           { lightAxis=null; }
 
+// Cast shadows off leaves only the form shadow (surfaces turned away from the
+// lamp), handy for studying the two separately.
+function toggleShadows() { castShadows=!castShadows; syncLitUI(); }
+
 function toggleLit() {
   if (!gl && !initGL()) {
     const b=document.getElementById('b-lit');
@@ -1631,6 +1644,10 @@ function syncLitUI() {
   b.textContent=lit?'ON':'OFF';
   b.classList.toggle('active',lit);
   document.getElementById('g-light').style.display=lit?'':'none';
+  document.getElementById('g-shadows').style.display=lit?'':'none';
+  const sb=document.getElementById('b-shadows');
+  sb.textContent=castShadows?'ON':'OFF';
+  sb.classList.toggle('active',castShadows);
   gcv.style.visibility=lit?'visible':'hidden';
 }
 function stopMan()           { manAxis=null; }
@@ -1729,6 +1746,7 @@ window.addEventListener('keydown', e=>{
     case 'g': case 'G': toggleGrid(); break;
     case 'n': case 'N': if (shape==='ribbon') rerollRibbon(); break;
     case 'l': case 'L': toggleLit(); break;
+    case 'h': case 'H': if (lit) toggleShadows(); break;
   }
 });
 window.addEventListener('keyup', e=>keys.delete(e.key));
