@@ -180,7 +180,7 @@ button.active { background: #cc8800; color: #080600; border-color: #cc8800; }
     <div class="lbl">FOV</div>
     <div class="row">
       <button onclick="adjFov(-20)">−</button>
-      <span class="val" id="v-fov">400</span>
+      <span class="val" id="v-fov">700</span>
       <button onclick="adjFov(+20)">+</button>
     </div>
   </div>
@@ -211,12 +211,15 @@ button.active { background: #cc8800; color: #080600; border-color: #cc8800; }
   </div>
 
   <div class="cg" id="g-light" style="display:none">
-    <div class="lbl">LIGHT DIR</div>
+    <div class="lbl">LIGHT X · Y · Z</div>
     <div class="row">
-      <button onpointerdown="startLight('az',-1)" onpointerup="stopLight()" onpointerleave="stopLight()">◀</button>
-      <button onpointerdown="startLight('el',+1)" onpointerup="stopLight()" onpointerleave="stopLight()">▲</button>
-      <button onpointerdown="startLight('el',-1)" onpointerup="stopLight()" onpointerleave="stopLight()">▼</button>
-      <button onpointerdown="startLight('az',+1)" onpointerup="stopLight()" onpointerleave="stopLight()">▶</button>
+      <button onpointerdown="startLight('x',-1)" onpointerup="stopLight()" onpointerleave="stopLight()" title="left (A)">◀</button>
+      <button onpointerdown="startLight('x',+1)" onpointerup="stopLight()" onpointerleave="stopLight()" title="right (D)">▶</button>
+      <button onpointerdown="startLight('y',+1)" onpointerup="stopLight()" onpointerleave="stopLight()" title="up (W)">▲</button>
+      <button onpointerdown="startLight('y',-1)" onpointerup="stopLight()" onpointerleave="stopLight()" title="down (S)">▼</button>
+      <button onpointerdown="startLight('z',-1)" onpointerup="stopLight()" onpointerleave="stopLight()" title="toward you (Z)">NEAR</button>
+      <button onpointerdown="startLight('z',+1)" onpointerup="stopLight()" onpointerleave="stopLight()" title="away from you (X)">FAR</button>
+      <button onclick="lightPos=LIGHT_HOME.slice()" title="put the lamp back">⌂</button>
     </div>
   </div>
 
@@ -235,7 +238,7 @@ button.active { background: #cc8800; color: #080600; border-color: #cc8800; }
   <div id="hints">
     <div>drag to rotate &nbsp;·&nbsp; scroll to zoom &nbsp;·&nbsp; shift+scroll FOV</div>
     <div>↑↓←→ pitch/yaw &nbsp;·&nbsp; Q/E roll &nbsp;·&nbsp; SPACE auto &nbsp;·&nbsp; +/− fov &nbsp;·&nbsp; [/] cubes·lobes &nbsp;·&nbsp; ,/. twist &nbsp;·&nbsp; G grid &nbsp;·&nbsp; N new curve &nbsp;·&nbsp; R reset</div>
-    <div>L lighting &nbsp;·&nbsp; WASD or shift+drag move light</div>
+    <div>L lighting &nbsp;·&nbsp; WASD or shift+drag move light &nbsp;·&nbsp; Z/X light near/far</div>
   </div>
   <div id="m-hints">drag to rotate &nbsp;·&nbsp; pinch to zoom</div>
 </div>
@@ -298,7 +301,7 @@ window.addEventListener('resize', resize);
 // ── State ─────────────────────────────────────────────────────────────────
 let shape    = 'cube';
 let orient   = wrot(wrot(id3(), rotX(-1.1)), rotY(0.3));
-let fov      = 400;
+let fov      = 700;
 let autoSpin = false;
 let nCubes   = 6;
 let frame    = 0;
@@ -1174,16 +1177,23 @@ const MESH = {
 };
 
 // ── Lit renderer (WebGL2) ─────────────────────────────────────────────────
-// One key light with cast shadows (a shadow map rendered from the light), a
-// weak bounce from below and a little ambient — the set-up of a plaster cast
-// under a studio lamp, so the light side, core shadow, reflected light and
-// cast shadow all read clearly. The light is fixed relative to the viewer, so
-// turning the object moves the shading across it.
-const SHADOW_SIZE = 2048, LIGHT_STEP = 0.03;
+// One lamp with cast shadows (a shadow map rendered from the lamp), a weak
+// bounce from below and a little ambient — the set-up of a plaster cast under
+// a studio lamp, so the light side, core shadow, reflected light and cast
+// shadow all read clearly.
+//
+// The lamp is a point in the scene, drawn as a small glowing bulb, and it
+// stays put while the object turns. Its brightness falls off with the square
+// of distance, so pulling it in close gives the hot near side and quick
+// fall-off of a real nearby lamp. Its position is kept in units of the
+// shape's bounding radius, so the same setting suits every shape.
+const SHADOW_SIZE = 2048, LIGHT_STEP = 0.04, LIGHT_MIN = 1.2, LIGHT_MAX = 6;
+const LIGHT_HOME = [-1.2, 0.75, -0.5], BULB_R = 0.06;
 const gcv = document.getElementById('gl');
 let gl = null, lit = false;
-let lightAz = -0.8, lightEl = 0.7, lightAxis = null, lightDir = 0;
+let lightPos = LIGHT_HOME.slice(), lightAxis = null, lightDir = 0;
 let glMain, glShadow, glVao, glVbo, glShadowTex, glShadowFb;
+let glBulbVao, glBulbCount = 0;
 let meshKey = '', meshCount = 0, meshRadius = 1;
 
 const GL_VS = `#version 300 es
@@ -1192,10 +1202,11 @@ layout(location=1) in vec3 aNrm;
 uniform mat3 uOrient;
 uniform vec2 uScale;      // fov·zoom over the half-width and half-height
 uniform vec3 uDepth;      // camera distance, near, far
+uniform vec4 uBulb;       // xyz centre, w radius; w > 0 draws the lamp itself
 out vec3 vW; out vec3 vN;
 void main() {
-  vec3 w = uOrient * aPos;
-  vW = w; vN = uOrient * aNrm;
+  vec3 w = uBulb.w > 0.0 ? aPos*uBulb.w + uBulb.xyz : uOrient * aPos;
+  vW = w; vN = uBulb.w > 0.0 ? aNrm : uOrient * aNrm;
   // The same perspective as the wireframe's proj(): screen = xy·s/(z+d).
   float cw = w.z + uDepth.x, n = uDepth.y, f = uDepth.z;
   gl_Position = vec4(w.xy * uScale, ((f+n)*cw - 2.0*f*n)/(f-n), cw);
@@ -1205,47 +1216,67 @@ const GL_FS = `#version 300 es
 precision highp float;
 precision highp sampler2DShadow;
 in vec3 vW; in vec3 vN;
-uniform vec3 uL, uLR, uLU;   // light direction and the shadow map's axes
-uniform float uLRad;         // half-size of the shadow map's view, world units
+uniform vec3 uLPos;          // lamp position
+uniform vec3 uLF, uLR, uLU;  // shadow camera: forward (lamp → origin), right, up
+uniform vec3 uLProj;         // shadow camera: tan of half-angle, near, far
+uniform float uLRad;         // the shape's bounding radius
 uniform vec3 uCam;
 uniform float uDouble;
+uniform vec4 uBulb;
 uniform sampler2DShadow uShadow;
 out vec4 outColor;
 
 float lightVisible(vec3 w, vec3 n, float ndl) {
   // Step out along the normal before looking up, more at grazing angles, so a
   // surface does not shadow itself.
-  vec3 p = w + n * uLRad * (0.004 + 0.01*(1.0 - ndl));
-  vec3 s = vec3(dot(p, uLR), dot(p, uLU), -dot(p, uL)) / uLRad * 0.5 + 0.5;
+  vec3 p = w + n * uLRad * (0.004 + 0.01*(1.0 - ndl)) - uLPos;
+  float z = dot(p, uLF), tn = uLProj.x, nr = uLProj.y, fr = uLProj.z;
+  vec2 uv = vec2(dot(p, uLR), dot(p, uLU)) / (tn*z) * 0.5 + 0.5;
+  float d = ((fr+nr)/(fr-nr) - 2.0*fr*nr/((fr-nr)*z)) * 0.5 + 0.5;
   float t = 1.0 / float(${SHADOW_SIZE}), acc = 0.0;
   for (int i=-2;i<=2;i++) for (int j=-2;j<=2;j++)
-    acc += texture(uShadow, vec3(s.xy + vec2(i,j)*t, s.z - 0.0008));
+    acc += texture(uShadow, vec3(uv + vec2(i,j)*t, d - 0.0002));
   return acc / 25.0;
 }
 
 void main() {
+  if (uBulb.w > 0.0) {
+    // The lamp: bright core, warmer towards its rim.
+    float f = max(dot(normalize(vN), normalize(uCam - vW)), 0.0);
+    outColor = vec4(mix(vec3(1.0, 0.62, 0.18), vec3(1.0, 0.97, 0.85), f), 1.0);
+    return;
+  }
   vec3 n = normalize(vN), v = normalize(uCam - vW);
   if (uDouble > 0.5 && dot(n, v) < 0.0) n = -n;
-  float ndl = max(dot(n, uL), 0.0);
+  vec3 toL = uLPos - vW;
+  float dist = length(toL);
+  vec3 L = toL / dist;
+  // Inverse-square fall-off, scaled so the shape's centre gets full light.
+  float fall = min(2.5, dot(uLPos, uLPos) / (dist*dist));
+  float ndl = max(dot(n, L), 0.0);
   float vis = ndl > 0.0 ? lightVisible(vW, n, ndl) : 0.0;
-  vec3 h = normalize(uL + v);
+  vec3 h = normalize(L + v);
   float spec = pow(max(dot(n, h), 0.0), 32.0) * 0.12 * vis * smoothstep(0.0, 0.1, ndl);
   // Reflected light: some from the table below, some from walls opposite the
   // lamp, so the shadow side is not a flat black.
-  float bounce = 0.10 * max(-n.y, 0.0) + 0.08 * max(dot(n, -uL), 0.0);
+  float bounce = 0.10 * max(-n.y, 0.0) + 0.08 * max(dot(n, -L), 0.0);
   vec3 albedo = vec3(0.80, 0.77, 0.72);
-  vec3 c = albedo * (ndl*vis + bounce + 0.04) + spec;
+  vec3 c = albedo * ((ndl*vis + spec)*fall + bounce + 0.04);
+  c = c / (1.0 + 0.25*max(c - 0.8, 0.0));   // ease highlights rather than clip
   outColor = vec4(pow(c, vec3(1.0/2.2)), 1.0);
 }`;
 
 const GL_SHADOW_VS = `#version 300 es
 layout(location=0) in vec3 aPos;
 uniform mat3 uOrient;
-uniform vec3 uL, uLR, uLU;
-uniform float uLRad;
+uniform vec3 uLPos, uLF, uLR, uLU, uLProj;
 void main() {
-  vec3 w = uOrient * aPos;
-  gl_Position = vec4(dot(w, uLR), dot(w, uLU), -dot(w, uL), uLRad);
+  // Perspective view from the lamp, aimed at the shape's centre and just wide
+  // enough to take in its bounding sphere.
+  vec3 p = uOrient * aPos - uLPos;
+  float z = dot(p, uLF), nr = uLProj.y, fr = uLProj.z;
+  gl_Position = vec4(dot(p, uLR)/uLProj.x, dot(p, uLU)/uLProj.x,
+                     ((fr+nr)*z - 2.0*fr*nr)/(fr-nr), z);
 }`;
 const GL_SHADOW_FS = `#version 300 es
 precision mediump float;
@@ -1283,6 +1314,21 @@ function initGL() {
   gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
   gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
 
+  // Unit sphere for the lamp.
+  const bulb = [];
+  meshGrid(bulb, 24, 12, (u, v) => {
+    const ph = 2*Math.PI*u, th = Math.PI*v;
+    const p = [Math.sin(th)*Math.cos(ph), Math.cos(th), Math.sin(th)*Math.sin(ph)];
+    return [p, p];
+  });
+  glBulbCount = bulb.length / 6;
+  glBulbVao = gl.createVertexArray(); gl.bindVertexArray(glBulbVao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(bulb), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+  gl.bindVertexArray(null);
+
   glShadowTex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, glShadowTex);
   gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, SHADOW_SIZE, SHADOW_SIZE);
@@ -1306,12 +1352,24 @@ function resizeGL() {
   gcv.width = Math.round(W*dpr); gcv.height = Math.round(H*dpr);
 }
 
-function lightVec() {
-  // az swings the light round the object, el raises it; az=0, el=0 is the
-  // light sitting at the viewer's eye (the camera looks along +z).
-  const c = Math.cos(lightEl);
-  return [c*Math.sin(lightAz), Math.sin(lightEl), -c*Math.cos(lightAz)];
+// Camera distance for the current shape, as in the wireframe projections.
+const camDist = () => fov / ((shape==='cube' || shape==='train') ? CAM : LCAM);
+
+// Keep the lamp outside the shape (its shadow view needs the whole shape in
+// front of it), within reach, and in front of the camera.
+function clampLight() {
+  for (let i=0;i<3;i++) lightPos[i] = Math.max(-LIGHT_MAX, Math.min(LIGHT_MAX, lightPos[i]));
+  const zMin = -0.85*camDist()/meshRadius;
+  if (lightPos[2] < zMin) lightPos[2] = zMin;
+  const r = Math.hypot(...lightPos);
+  if (r < LIGHT_MIN) {
+    const k = LIGHT_MIN/Math.max(r, 1e-6);
+    lightPos = r > 1e-6 ? lightPos.map(v=>v*k) : [0, LIGHT_MIN, 0];
+  }
 }
+
+// Lamp position in world units. x right, y up, z away from the viewer.
+const lightWorld = () => lightPos.map(v => v*meshRadius);
 
 function uploadMesh() {
   const key = [shape, W, H, nCubes, ribVersion].join('|');
@@ -1328,16 +1386,21 @@ function uploadMesh() {
 
 function renderLit() {
   uploadMesh();
-  const L = lightVec();
-  const up0 = Math.abs(L[1]) > 0.99 ? [1,0,0] : [0,1,0];
-  const LR = vunit(vcross(up0, L)), LU = vcross(L, LR);
+  clampLight();
+  const P = lightWorld(), R = meshRadius, dist = Math.hypot(...P);
+  const LF = vscale(P, -1/dist);
+  const up0 = Math.abs(LF[1]) > 0.99 ? [1,0,0] : [0,1,0];
+  const LR = vunit(vcross(up0, LF)), LU = vcross(LR, LF);
+  const proj = [R/Math.sqrt(dist*dist - R*R), Math.max(0.02*R, dist - R), dist + R];
   const om = new Float32Array(9);       // column-major for GLSL
   for (let j=0;j<3;j++) for (let i=0;i<3;i++) om[j*3+i] = orient[i][j];
 
   const setLight = p => {
     gl.uniformMatrix3fv(p.u.uOrient, false, om);
-    gl.uniform3fv(p.u.uL, L); gl.uniform3fv(p.u.uLR, LR); gl.uniform3fv(p.u.uLU, LU);
-    gl.uniform1f(p.u.uLRad, meshRadius);
+    gl.uniform3fv(p.u.uLPos, P); gl.uniform3fv(p.u.uLF, LF);
+    gl.uniform3fv(p.u.uLR, LR); gl.uniform3fv(p.u.uLU, LU);
+    gl.uniform3fv(p.u.uLProj, proj);
+    if (p.u.uLRad) gl.uniform1f(p.u.uLRad, R);
   };
 
   gl.bindVertexArray(glVao);
@@ -1358,30 +1421,49 @@ function renderLit() {
   gl.clearColor(0x0d/255, 0x09/255, 0, 1);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   gl.useProgram(glMain); setLight(glMain);
-  const d = fov / ((shape==='cube' || shape==='train') ? CAM : LCAM);
+  const d = camDist(), br = BULB_R*R;
+  // Depth range covers the shape and the lamp wherever it has been moved.
+  const zNear = Math.min(-R, P[2] - br) + d, zFar = Math.max(R, P[2] + br) + d;
   gl.uniform2f(glMain.u.uScale, fov*zoom/(W/2), fov*zoom/(H/2));
-  gl.uniform3f(glMain.u.uDepth, d, Math.max(0.01, d - meshRadius*1.2), d + meshRadius*1.2);
+  gl.uniform3f(glMain.u.uDepth, d, Math.max(0.01, zNear*0.9), zFar*1.1);
   gl.uniform3f(glMain.u.uCam, 0, 0, -d);
   gl.uniform1f(glMain.u.uDouble, shape==='ribbon' ? 1 : 0);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, glShadowTex);
   gl.uniform1i(glMain.u.uShadow, 0);
+  gl.uniform4f(glMain.u.uBulb, 0, 0, 0, 0);
   gl.drawArrays(gl.TRIANGLES, 0, meshCount);
+
+  // The lamp itself.
+  gl.bindVertexArray(glBulbVao);
+  gl.uniform4f(glMain.u.uBulb, P[0], P[1], P[2], br);
+  gl.drawArrays(gl.TRIANGLES, 0, glBulbCount);
 }
 
-// Little dial in the corner: where the light is, seen from the viewer's seat.
-// A filled dot is a light in front of the object, a ring one behind it.
+// Corner map of the lamp: a view from above (x across, z up the page, the
+// viewer at the bottom) with the shape as a circle, and a side bar for height.
+// Useful when the lamp is off-screen or hidden behind the shape.
 function drawLightGizmo() {
-  const L = lightVec(), r = 22, cx = 16 + r, cy = 16 + r;
+  const S = 22/LIGHT_MAX*1.6, cx = W - 16 - 100, cy = 16 + 40, L = lightPos;
   ctx.lineWidth = 1;
+  ctx.strokeStyle = '#3a2200';
+  ctx.strokeRect(cx-40, cy-40, 80, 80);
   ctx.strokeStyle = '#7a4a00';
-  ctx.beginPath(); ctx.arc(cx, cy, r, 0, 2*Math.PI); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(cx-r, cy); ctx.lineTo(cx+r, cy); ctx.moveTo(cx, cy-r); ctx.lineTo(cx, cy+r); ctx.stroke();
-  const x = cx + L[0]*r, y = cy - L[1]*r;
-  ctx.beginPath(); ctx.arc(x, y, 5, 0, 2*Math.PI);
-  if (L[2] <= 0) { ctx.fillStyle = '#ffcc44'; ctx.fill(); }
-  else { ctx.strokeStyle = '#ffcc44'; ctx.lineWidth = 1.5; ctx.stroke(); }
+  ctx.beginPath(); ctx.arc(cx, cy, S, 0, 2*Math.PI); ctx.stroke();
+  // Viewer.
+  ctx.fillStyle = '#7a4a00';
+  ctx.beginPath(); ctx.moveTo(cx, cy+36); ctx.lineTo(cx-4, cy+40); ctx.lineTo(cx+4, cy+40); ctx.fill();
+  const clamp40 = v => Math.max(-37, Math.min(37, v));
+  ctx.fillStyle = '#ffcc44';
+  ctx.beginPath(); ctx.arc(cx + clamp40(L[0]*S), cy - clamp40(L[2]*S), 4, 0, 2*Math.PI); ctx.fill();
+  // Height bar.
+  const bx = cx + 52;
+  ctx.strokeStyle = '#7a4a00';
+  ctx.beginPath(); ctx.moveTo(bx, cy-40); ctx.lineTo(bx, cy+40); ctx.moveTo(bx-4, cy); ctx.lineTo(bx+4, cy); ctx.stroke();
+  ctx.beginPath(); ctx.arc(bx, cy - clamp40(L[1]*S), 4, 0, 2*Math.PI); ctx.fill();
   ctx.fillStyle = '#7a4a00'; ctx.font = '10px Courier New, monospace';
-  ctx.fillText('LIGHT', cx + r + 6, cy + 4);
+  ctx.textAlign = 'right';
+  ctx.fillText(`LIGHT  x ${L[0].toFixed(1)}  y ${L[1].toFixed(1)}  z ${L[2].toFixed(1)}`, W-16, cy+56);
+  ctx.textAlign = 'left';
 }
 
 // ── Animation loop ─────────────────────────────────────────────────────────
@@ -1410,14 +1492,15 @@ function tick() {
   }
   if (++frame%120===0) orient=orthonorm(orient);
 
-  if (lightAxis) {
-    if (lightAxis==='az') lightAz+=LIGHT_STEP*lightDir;
-    else lightEl=Math.max(-1.45,Math.min(1.45,lightEl+LIGHT_STEP*lightDir));
-  }
-  if (keys.has('a')||keys.has('A')) lightAz-=LIGHT_STEP;
-  if (keys.has('d')||keys.has('D')) lightAz+=LIGHT_STEP;
-  if (keys.has('w')||keys.has('W')) lightEl=Math.min( 1.45,lightEl+LIGHT_STEP);
-  if (keys.has('s')||keys.has('S')) lightEl=Math.max(-1.45,lightEl-LIGHT_STEP);
+  // Lamp: buttons held, A/D x, W/S y, Z/X z (Z brings it toward you).
+  if (lightAxis) lightPos['xyz'.indexOf(lightAxis)] += LIGHT_STEP*lightDir;
+  const held = k => keys.has(k) || keys.has(k.toUpperCase());
+  if (held('a')) lightPos[0]-=LIGHT_STEP;
+  if (held('d')) lightPos[0]+=LIGHT_STEP;
+  if (held('w')) lightPos[1]+=LIGHT_STEP;
+  if (held('s')) lightPos[1]-=LIGHT_STEP;
+  if (held('z')) lightPos[2]-=LIGHT_STEP;
+  if (held('x')) lightPos[2]+=LIGHT_STEP;
 
   if (lit) {
     ctx.clearRect(0,0,W,H);
@@ -1501,30 +1584,30 @@ function syncUI() {
 function resetScene() {
   if (shape==='cube') {
     orient=wrot(wrot(id3(),rotX(-1.1)),rotY(0.3));
-    fov=400; autoSpin=false; nCubes=6; zoom=1;
+    fov=700; autoSpin=false; nCubes=6; zoom=1;
   } else if (shape==='cylinder') {
     orient=wrot(wrot(id3(),rotX(0.25)),rotY(0.5));
-    fov=800; autoSpin=false; zoom=0.5;
+    fov=700; autoSpin=false; zoom=0.5;
   } else if (shape==='spiked') {
     orient=wrot(wrot(id3(),rotX(0.5)),rotY(0.8));
-    fov=400; autoSpin=false; zoom=1;
+    fov=700; autoSpin=false; zoom=1;
   } else if (shape==='train') {
     orient=wrot(wrot(id3(),rotX(0.5)),rotY(0.3));
-    fov=400; autoSpin=false; nCubes=40; zoom=1;
+    fov=700; autoSpin=false; nCubes=40; zoom=1;
   } else if (shape==='torus') {
     orient=wrot(wrot(id3(),rotX(-0.5)),rotY(0.4));
-    fov=400; autoSpin=false; zoom=1;
+    fov=700; autoSpin=false; zoom=1;
   } else if (shape==='morph') {
     orient=wrot(wrot(id3(),rotY(2.2)),rotX(-0.4));
-    fov=400; autoSpin=false; zoom=1;
+    fov=700; autoSpin=false; zoom=1;
   } else if (shape==='ribbon') {
     orient=wrot(wrot(id3(),rotX(-0.4)),rotY(0.5));
-    fov=400; autoSpin=false; zoom=1;
+    fov=700; autoSpin=false; zoom=1;
     ribLobes=3; ribTwist=1;
     rerollRibbon();
   } else {
     orient=wrot(wrot(id3(),rotX(0.25)),rotY(Math.PI+0.55));
-    fov=380; autoSpin=false; zoom=1;
+    fov=700; autoSpin=false; zoom=1;
   }
   syncUI();
 }
@@ -1561,8 +1644,8 @@ window.addEventListener('mouseup',  ()=>dragging=false);
 window.addEventListener('mousemove', e=>{
   if (!dragging) return;
   if (lit && e.shiftKey) {
-    lightAz+=(e.clientX-dragX)*0.01;
-    lightEl=Math.max(-1.45,Math.min(1.45,lightEl-(e.clientY-dragY)*0.01));
+    lightPos[0]+=(e.clientX-dragX)*0.012;
+    lightPos[1]-=(e.clientY-dragY)*0.012;
     dragX=e.clientX; dragY=e.clientY;
     return;
   }
