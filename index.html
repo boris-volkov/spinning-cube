@@ -23,11 +23,15 @@ body {
 }
 canvas {
   display: block;
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   cursor: grab;
 }
 canvas:active { cursor: grabbing; }
+#gl { visibility: hidden; }
+#cv { z-index: 1; }
 #hint { display: none; }
 #controls {
   border-top: 1px solid #3a2200;
@@ -101,6 +105,7 @@ button.active { background: #cc8800; color: #080600; border-color: #cc8800; }
 <body>
 
 <div id="canvas-wrap">
+  <canvas id="gl"></canvas>
   <canvas id="cv"></canvas>
   <div id="hint">drag to rotate · scroll to zoom · shift+scroll for FOV</div>
 </div>
@@ -118,6 +123,7 @@ button.active { background: #cc8800; color: #080600; border-color: #cc8800; }
         <button id="sm-train"     onclick="setShape('train')"                >CUBE TRAIN</button>
         <button id="sm-torus"     onclick="setShape('torus')"                >TORUS</button>
         <button id="sm-ribbon"    onclick="setShape('ribbon')"              >RIBBON</button>
+        <button id="sm-morph"     onclick="setShape('morph')"               >ROUND TO SQUARE</button>
       </div>
     </div>
   </div>
@@ -200,6 +206,21 @@ button.active { background: #cc8800; color: #080600; border-color: #cc8800; }
   </div>
 
   <div class="cg">
+    <div class="lbl">LIGHTING</div>
+    <button id="b-lit" onclick="toggleLit()">OFF</button>
+  </div>
+
+  <div class="cg" id="g-light" style="display:none">
+    <div class="lbl">LIGHT DIR</div>
+    <div class="row">
+      <button onpointerdown="startLight('az',-1)" onpointerup="stopLight()" onpointerleave="stopLight()">◀</button>
+      <button onpointerdown="startLight('el',+1)" onpointerup="stopLight()" onpointerleave="stopLight()">▲</button>
+      <button onpointerdown="startLight('el',-1)" onpointerup="stopLight()" onpointerleave="stopLight()">▼</button>
+      <button onpointerdown="startLight('az',+1)" onpointerup="stopLight()" onpointerleave="stopLight()">▶</button>
+    </div>
+  </div>
+
+  <div class="cg">
     <div class="lbl">&nbsp;</div>
     <button id="b-grid" onclick="toggleGrid()">GRID</button>
   </div>
@@ -214,6 +235,7 @@ button.active { background: #cc8800; color: #080600; border-color: #cc8800; }
   <div id="hints">
     <div>drag to rotate &nbsp;·&nbsp; scroll to zoom &nbsp;·&nbsp; shift+scroll FOV</div>
     <div>↑↓←→ pitch/yaw &nbsp;·&nbsp; Q/E roll &nbsp;·&nbsp; SPACE auto &nbsp;·&nbsp; +/− fov &nbsp;·&nbsp; [/] cubes·lobes &nbsp;·&nbsp; ,/. twist &nbsp;·&nbsp; G grid &nbsp;·&nbsp; N new curve &nbsp;·&nbsp; R reset</div>
+    <div>L lighting &nbsp;·&nbsp; WASD or shift+drag move light</div>
   </div>
   <div id="m-hints">drag to rotate &nbsp;·&nbsp; pinch to zoom</div>
 </div>
@@ -268,6 +290,8 @@ function resize() {
   buildSpikedCube();
   buildTorus();
   buildRibbon();
+  buildMorph();
+  resizeGL();
 }
 window.addEventListener('resize', resize);
 
@@ -692,7 +716,7 @@ const RIB_SAMPLES = 200, RIB_HALFW = 0.11, RIB_RUNG = 4;
 // rail never folds through itself; RIB_WOBMAX caps how deep the lobes may go.
 const RIB_MAXBEND = 0.75, RIB_WOBMAX = 0.55, RIB_LOBE_MAX = 8, RIB_TWIST_MAX = 4;
 let ribQuads = [], ribScale = 1, ribSeed = null;
-let ribLobes = 3, ribTwist = 1, ribDepth = 0, ribAxial = 0;
+let ribLobes = 3, ribTwist = 1, ribDepth = 0, ribAxial = 0, ribVersion = 0;
 
 const vsub   = (a,b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
 const vdot   = (a,b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
@@ -858,8 +882,11 @@ function buildRibbon() {
       aL: vsub(P[i],oa), aR: [P[i][0]+oa[0],P[i][1]+oa[1],P[i][2]+oa[2]],
       bL: vsub(P[j],ob), bR: [P[j][0]+ob[0],P[j][1]+ob[1],P[j][2]+ob[2]],
       rung: i%RIB_RUNG===0,
+      // Band normals at each end, for the lit renderer.
+      na: vcross(T[i], Nm[i]), nb: vcross(T[j], Nj),
     });
   }
+  ribVersion++;
 }
 
 function drawRibbon() {
@@ -911,10 +938,456 @@ function drawRibbon() {
   }
 }
 
+// ── Round to square ───────────────────────────────────────────────────────
+// A cylinder on one end, a square prism on the other, and a smooth transition
+// between. Every cross-section is a rounded square: half-side 1, corner radius
+// ρ. At ρ=1 the corners meet and it is the unit circle; at ρ=0 it is a sharp
+// square of side 2, so the cylinder fits exactly inside the prism. Through the
+// middle ρ falls along a smoothstep, which has zero slope at both ends — the
+// surface meets the cylinder and the prism without a crease, while the flat
+// faces widen and the corners tighten until they become true edges.
+const MOR_CYL = 1.2, MOR_MID = 2.2, MOR_BOX = 1.2, MOR_ARC = 16;
+const MOR_HALF = (MOR_CYL + MOR_MID + MOR_BOX) / 2;
+let morEdges = [], morScale = 1;
+
+// ρ and dρ/da at axial position a (cylinder at −MOR_HALF, prism at +MOR_HALF).
+function morRho(a) {
+  const t = Math.max(0, Math.min(1, (a + MOR_HALF - MOR_CYL) / MOR_MID));
+  return [1 - t*t*(3 - 2*t), (t > 0 && t < 1) ? -6*t*(1 - t)/MOR_MID : 0];
+}
+
+// One cross-section as a closed loop with a fixed number of points, so that
+// neighbouring sections line up point for point. Each quadrant is a face
+// midpoint followed by the corner arc; the straight stretches between are the
+// flat faces. Points come back as [x, y, z] with normals, x along the axis.
+function morSection(a) {
+  const [rho, drho] = morRho(a), out = [];
+  for (let q = 0; q < 4; q++) {
+    const c = Math.cos(q*Math.PI/2), s = Math.sin(q*Math.PI/2);
+    const put = (py, pz, ny, nz, slope) => {
+      // The section's outward push along its own normal as a grows; the
+      // surface normal leans back against that.
+      const n = vunit([-slope, ny*c - nz*s, ny*s + nz*c]);
+      out.push({p:[a, py*c - pz*s, py*s + pz*c], n});
+    };
+    put(1, 0, 1, 0, 0);
+    for (let i = 0; i <= MOR_ARC; i++) {
+      const phi = Math.PI/2*i/MOR_ARC, ny = Math.cos(phi), nz = Math.sin(phi);
+      put(1 - rho + rho*ny, 1 - rho + rho*nz, ny, nz, drho*(1 - ny - nz));
+    }
+  }
+  return out;
+}
+
+function morAxialSamples(transitionSteps) {
+  const xs = [-MOR_HALF];
+  for (let i = 0; i <= transitionSteps; i++) xs.push(-MOR_HALF + MOR_CYL + MOR_MID*i/transitionSteps);
+  xs.push(MOR_HALF);
+  return xs;
+}
+
+function buildMorph() {
+  morScale = (H * 0.34) / (Math.hypot(MOR_HALF, Math.SQRT2) * LCAM);
+  morEdges = [];
+  const sc = morScale;
+  const addE = (a, b) => morEdges.push({a:a.map(v=>v*sc), b:b.map(v=>v*sc)});
+  // Rings: the two ends, the middle of each straight section, and evenly
+  // through the transition.
+  const rings = [-MOR_HALF, -MOR_HALF + MOR_CYL/2, ...morAxialSamples(6).slice(1, -1),
+                 MOR_HALF - MOR_BOX/2, MOR_HALF];
+  for (const a of rings) {
+    const S = morSection(a);
+    for (let k = 0; k < S.length; k++) addE(S[k].p, S[(k+1) % S.length].p);
+  }
+  // Lengthwise lines at the face middles, the corners and halfway between.
+  const per = MOR_ARC + 2, picks = [0, 1 + MOR_ARC/4, 1 + MOR_ARC/2, 1 + 3*MOR_ARC/4];
+  const secs = morAxialSamples(24).map(morSection);
+  for (let q = 0; q < 4; q++)
+    for (const k of picks)
+      for (let j = 0; j + 1 < secs.length; j++)
+        addE(secs[j][q*per + k].p, secs[j+1][q*per + k].p);
+}
+
+function drawMorph() {
+  const n = morEdges.length, zs = Math.hypot(MOR_HALF, Math.SQRT2)*morScale;
+  const wa = new Array(n), wb = new Array(n), ord = new Array(n);
+  for (let i=0;i<n;i++) {
+    wa[i]=apply3(orient,morEdges[i].a);
+    wb[i]=apply3(orient,morEdges[i].b);
+    ord[i]={mz:(wa[i][2]+wb[i][2])*0.5, i};
+  }
+  ord.sort((a,b)=>b.mz-a.mz);
+  for (const {mz,i} of ord) {
+    const dt=Math.max(0,Math.min(1,(mz+zs)/(2*zs)));
+    const br=1-dt*0.80;
+    ctx.strokeStyle=`rgb(${(235*br)|0},${(205*br)|0},${(150*br)|0})`;
+    ctx.lineWidth=Math.max(0.5,3.0-dt*2.5);
+    const pa=lproj(wa[i]), pb=lproj(wb[i]);
+    ctx.beginPath(); ctx.moveTo(pa[0],pa[1]); ctx.lineTo(pb[0],pb[1]); ctx.stroke();
+  }
+}
+
+// ── Solid meshes for the lit renderer ─────────────────────────────────────
+// Each shape also comes as a triangle mesh in the same model units as its
+// wireframe, so switching lighting on and off keeps it the same size and pose.
+// A mesh is a flat list of [x y z nx ny nz] per vertex, three per triangle.
+function meshTri(m, a, na, b, nb, c, nc) { m.push(...a, ...na, ...b, ...nb, ...c, ...nc); }
+function meshQuad(m, p0, n0, p1, n1, p2, n2, p3, n3) {
+  meshTri(m, p0, n0, p1, n1, p2, n2);
+  meshTri(m, p0, n0, p2, n2, p3, n3);
+}
+// Surface f(u,v) → [point, normal], u and v each over [0,1].
+function meshGrid(m, nu, nv, f) {
+  const P = [];
+  for (let j=0;j<=nv;j++) for (let i=0;i<=nu;i++) P.push(f(i/nu, j/nv));
+  for (let j=0;j<nv;j++) for (let i=0;i<nu;i++) {
+    const a=P[j*(nu+1)+i], b=P[j*(nu+1)+i+1], c=P[(j+1)*(nu+1)+i+1], d=P[(j+1)*(nu+1)+i];
+    meshQuad(m, a[0],a[1], b[0],b[1], c[0],c[1], d[0],d[1]);
+  }
+}
+// Flat polygon fanned from a centre point, all with one normal.
+function meshFan(m, centre, ring, n) {
+  for (let i=0;i<ring.length;i++) meshTri(m, centre, n, ring[i], n, ring[(i+1)%ring.length], n);
+}
+const vadd   = (a,b) => [a[0]+b[0], a[1]+b[1], a[2]+b[2]];
+const vscale = (a,k) => [a[0]*k, a[1]*k, a[2]*k];
+const CUBE_FACES = [
+  {n:[0,1,0],  u:[1,0,0],  v:[0,0,-1]}, {n:[0,-1,0], u:[1,0,0],  v:[0,0,1]},
+  {n:[0,0,1],  u:[1,0,0],  v:[0,1,0]},  {n:[0,0,-1], u:[-1,0,0], v:[0,1,0]},
+  {n:[1,0,0],  u:[0,0,-1], v:[0,1,0]},  {n:[-1,0,0], u:[0,0,1],  v:[0,1,0]},
+];
+// Cube of half-size s, turned by rotation R and moved to `at`.
+function meshBox(m, R, at, s) {
+  const X = p => vadd(apply3(R, vscale(p, s)), at);
+  for (const {n,u,v} of CUBE_FACES) {
+    const c = (a,b) => X([n[0]+a*u[0]+b*v[0], n[1]+a*u[1]+b*v[1], n[2]+a*u[2]+b*v[2]]);
+    const N = apply3(R, n);
+    meshQuad(m, c(-1,-1),N, c(1,-1),N, c(1,1),N, c(-1,1),N);
+  }
+}
+// Cylinder from base centre c along unit axis ax, radius r, length h.
+function meshCyl(m, c, ax, u, v, r, h, segs, capBase, capTop) {
+  const at = (t, y) => vadd(c, vadd(vscale(ax, y), vadd(vscale(u, r*Math.cos(t)), vscale(v, r*Math.sin(t)))));
+  meshGrid(m, segs, 1, (s, k) => {
+    const t = 2*Math.PI*s;
+    return [at(t, k*h), vadd(vscale(u, Math.cos(t)), vscale(v, Math.sin(t)))];
+  });
+  const ring = y => Array.from({length:segs}, (_, i) => at(2*Math.PI*i/segs, y));
+  if (capBase) meshFan(m, c, ring(0).reverse(), vscale(ax, -1));
+  if (capTop)  meshFan(m, vadd(c, vscale(ax, h)), ring(h), ax);
+}
+
+function meshScaled(m, sc) {
+  for (let i=0;i<m.length;i+=6) { m[i]*=sc; m[i+1]*=sc; m[i+2]*=sc; }
+  return m;
+}
+
+const MESH = {
+  cube() {
+    const m = [], r = ringR(nCubes);
+    for (let ci=0; ci<nCubes; ci++) {
+      const a = 2*Math.PI*ci/nCubes;
+      meshBox(m, rotY(-a), [r*Math.cos(a), 0, r*Math.sin(a)], 1);
+    }
+    return m;
+  },
+  train() {
+    const m = [];
+    for (let ci=0; ci<nCubes; ci++) {
+      const t = 2*Math.PI*ci/nCubes;
+      meshBox(m, trainMat(t), trainPath(t), 0.35);
+    }
+    return m;
+  },
+  cylinder() {
+    const m = [];
+    meshCyl(m, [0,-1.5,0], [0,1,0], [1,0,0], [0,0,1], 1, 3, 96, true, true);
+    return meshScaled(m, cylScale);
+  },
+  spiked() {
+    const m = [];
+    meshBox(m, id3(), [0,0,0], 1);
+    for (const {n,u,v} of CUBE_FACES) meshCyl(m, n, n, u, v, SPK_R, SPK_H, 48, false, true);
+    return meshScaled(m, spkScale);
+  },
+  torus() {
+    const m = [];
+    meshGrid(m, 128, 64, (u, v) => {
+      const phi = 2*Math.PI*u, th = 2*Math.PI*v;
+      return [torusPoint(phi, th), [Math.cos(th)*Math.cos(phi), Math.sin(th), Math.cos(th)*Math.sin(phi)]];
+    });
+    return meshScaled(m, torScale);
+  },
+  loomis() {
+    // Sphere with its sides sliced flat at x = ±XC, plus the jaw block: the
+    // front half of an upright cylinder, trimmed to the same side planes.
+    // The parts overlap; the depth buffer keeps only the outer surface.
+    const m = [], th0 = Math.acos(XC), rc = Math.sqrt(1 - XC*XC);
+    meshGrid(m, 96, 64, (u, v) => {
+      const th = th0 + (Math.PI - 2*th0)*u, ph = 2*Math.PI*v;
+      const p = [Math.cos(th), Math.sin(th)*Math.cos(ph), Math.sin(th)*Math.sin(ph)];
+      return [vscale(p, HR), p];
+    });
+    for (const sx of [1, -1]) {
+      const ring = Array.from({length:96}, (_, i) => {
+        const ph = 2*Math.PI*i/96; return [sx*XC, rc*Math.cos(ph), rc*Math.sin(ph)];
+      });
+      meshFan(m, [sx*XC, 0, 0], ring, [sx, 0, 0]);
+    }
+    const t0 = Math.acos(XC/FR), zf = Math.sqrt(FR*FR - XC*XC);
+    meshGrid(m, 48, 1, (u, v) => {
+      const t = t0 + (Math.PI - 2*t0)*u, y = FYT + (FYB - FYT)*v;
+      return [[FR*Math.cos(t), y, FZO + FR*Math.sin(t)], [Math.cos(t), 0, Math.sin(t)]];
+    });
+    for (const sx of [1, -1]) {
+      const n = [sx, 0, 0];
+      meshQuad(m, [sx*XC,FYT,0],n, [sx*XC,FYT,zf],n, [sx*XC,FYB,zf],n, [sx*XC,FYB,0],n);
+    }
+    const bz = [0,0,-1];
+    meshQuad(m, [-XC,FYT,0],bz, [XC,FYT,0],bz, [XC,FYB,0],bz, [-XC,FYB,0],bz);
+    const chin = [[-XC,FYB,0], [XC,FYB,0]];
+    for (let i=0;i<=48;i++) {
+      const t = t0 + (Math.PI - 2*t0)*i/48;
+      chin.push([FR*Math.cos(t), FYB, FZO + FR*Math.sin(t)]);
+    }
+    meshFan(m, [0, FYB, 0.35], chin, [0,-1,0]);
+    return meshScaled(m, hScale);
+  },
+  ribbon() {
+    const m = [];
+    for (const q of ribQuads) meshQuad(m, q.aL,q.na, q.aR,q.na, q.bR,q.nb, q.bL,q.nb);
+    return m;
+  },
+  morph() {
+    const m = [], secs = morAxialSamples(64).map(morSection), K = secs[0].length;
+    for (let j=0;j+1<secs.length;j++) {
+      const A = secs[j], B = secs[j+1];
+      for (let k=0;k<K;k++) {
+        const k2 = (k+1)%K;
+        meshQuad(m, A[k].p,A[k].n, A[k2].p,A[k2].n, B[k2].p,B[k2].n, B[k].p,B[k].n);
+      }
+    }
+    meshFan(m, [-MOR_HALF,0,0], secs[0].map(s=>s.p), [-1,0,0]);
+    meshFan(m, [ MOR_HALF,0,0], secs[secs.length-1].map(s=>s.p), [1,0,0]);
+    return meshScaled(m, morScale);
+  },
+};
+
+// ── Lit renderer (WebGL2) ─────────────────────────────────────────────────
+// One key light with cast shadows (a shadow map rendered from the light), a
+// weak bounce from below and a little ambient — the set-up of a plaster cast
+// under a studio lamp, so the light side, core shadow, reflected light and
+// cast shadow all read clearly. The light is fixed relative to the viewer, so
+// turning the object moves the shading across it.
+const SHADOW_SIZE = 2048, LIGHT_STEP = 0.03;
+const gcv = document.getElementById('gl');
+let gl = null, lit = false;
+let lightAz = -0.8, lightEl = 0.7, lightAxis = null, lightDir = 0;
+let glMain, glShadow, glVao, glVbo, glShadowTex, glShadowFb;
+let meshKey = '', meshCount = 0, meshRadius = 1;
+
+const GL_VS = `#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNrm;
+uniform mat3 uOrient;
+uniform vec2 uScale;      // fov·zoom over the half-width and half-height
+uniform vec3 uDepth;      // camera distance, near, far
+out vec3 vW; out vec3 vN;
+void main() {
+  vec3 w = uOrient * aPos;
+  vW = w; vN = uOrient * aNrm;
+  // The same perspective as the wireframe's proj(): screen = xy·s/(z+d).
+  float cw = w.z + uDepth.x, n = uDepth.y, f = uDepth.z;
+  gl_Position = vec4(w.xy * uScale, ((f+n)*cw - 2.0*f*n)/(f-n), cw);
+}`;
+
+const GL_FS = `#version 300 es
+precision highp float;
+precision highp sampler2DShadow;
+in vec3 vW; in vec3 vN;
+uniform vec3 uL, uLR, uLU;   // light direction and the shadow map's axes
+uniform float uLRad;         // half-size of the shadow map's view, world units
+uniform vec3 uCam;
+uniform float uDouble;
+uniform sampler2DShadow uShadow;
+out vec4 outColor;
+
+float lightVisible(vec3 w, vec3 n, float ndl) {
+  // Step out along the normal before looking up, more at grazing angles, so a
+  // surface does not shadow itself.
+  vec3 p = w + n * uLRad * (0.004 + 0.01*(1.0 - ndl));
+  vec3 s = vec3(dot(p, uLR), dot(p, uLU), -dot(p, uL)) / uLRad * 0.5 + 0.5;
+  float t = 1.0 / float(${SHADOW_SIZE}), acc = 0.0;
+  for (int i=-2;i<=2;i++) for (int j=-2;j<=2;j++)
+    acc += texture(uShadow, vec3(s.xy + vec2(i,j)*t, s.z - 0.0008));
+  return acc / 25.0;
+}
+
+void main() {
+  vec3 n = normalize(vN), v = normalize(uCam - vW);
+  if (uDouble > 0.5 && dot(n, v) < 0.0) n = -n;
+  float ndl = max(dot(n, uL), 0.0);
+  float vis = ndl > 0.0 ? lightVisible(vW, n, ndl) : 0.0;
+  vec3 h = normalize(uL + v);
+  float spec = pow(max(dot(n, h), 0.0), 32.0) * 0.12 * vis * smoothstep(0.0, 0.1, ndl);
+  // Reflected light: some from the table below, some from walls opposite the
+  // lamp, so the shadow side is not a flat black.
+  float bounce = 0.10 * max(-n.y, 0.0) + 0.08 * max(dot(n, -uL), 0.0);
+  vec3 albedo = vec3(0.80, 0.77, 0.72);
+  vec3 c = albedo * (ndl*vis + bounce + 0.04) + spec;
+  outColor = vec4(pow(c, vec3(1.0/2.2)), 1.0);
+}`;
+
+const GL_SHADOW_VS = `#version 300 es
+layout(location=0) in vec3 aPos;
+uniform mat3 uOrient;
+uniform vec3 uL, uLR, uLU;
+uniform float uLRad;
+void main() {
+  vec3 w = uOrient * aPos;
+  gl_Position = vec4(dot(w, uLR), dot(w, uLU), -dot(w, uL), uLRad);
+}`;
+const GL_SHADOW_FS = `#version 300 es
+precision mediump float;
+void main() {}`;
+
+function glProgram(vs, fs) {
+  const mk = (type, src) => {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    return sh;
+  };
+  const p = gl.createProgram();
+  gl.attachShader(p, mk(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, mk(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  p.u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i=0;i<n;i++) { const nm = gl.getActiveUniform(p, i).name; p.u[nm] = gl.getUniformLocation(p, nm); }
+  return p;
+}
+
+function initGL() {
+  const g = gcv.getContext('webgl2', {antialias: true});
+  if (!g) return false;
+  gl = g;
+  try {
+    glMain = glProgram(GL_VS, GL_FS);
+    glShadow = glProgram(GL_SHADOW_VS, GL_SHADOW_FS);
+  } catch (err) { console.error(err); gl = null; return false; }
+
+  glVao = gl.createVertexArray(); gl.bindVertexArray(glVao);
+  glVbo = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, glVbo);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+
+  glShadowTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, glShadowTex);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, SHADOW_SIZE, SHADOW_SIZE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
+  glShadowFb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, glShadowFb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, glShadowTex, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  resizeGL();
+  return true;
+}
+
+function resizeGL() {
+  if (!gl) return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  gcv.width = Math.round(W*dpr); gcv.height = Math.round(H*dpr);
+}
+
+function lightVec() {
+  // az swings the light round the object, el raises it; az=0, el=0 is the
+  // light sitting at the viewer's eye (the camera looks along +z).
+  const c = Math.cos(lightEl);
+  return [c*Math.sin(lightAz), Math.sin(lightEl), -c*Math.cos(lightAz)];
+}
+
+function uploadMesh() {
+  const key = [shape, W, H, nCubes, ribVersion].join('|');
+  if (key === meshKey) return;
+  meshKey = key;
+  const data = new Float32Array((MESH[shape] || MESH.loomis)());
+  let r = 0;
+  for (let i=0;i<data.length;i+=6) r = Math.max(r, Math.hypot(data[i], data[i+1], data[i+2]));
+  meshRadius = r * 1.05;
+  meshCount = data.length / 6;
+  gl.bindBuffer(gl.ARRAY_BUFFER, glVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+}
+
+function renderLit() {
+  uploadMesh();
+  const L = lightVec();
+  const up0 = Math.abs(L[1]) > 0.99 ? [1,0,0] : [0,1,0];
+  const LR = vunit(vcross(up0, L)), LU = vcross(L, LR);
+  const om = new Float32Array(9);       // column-major for GLSL
+  for (let j=0;j<3;j++) for (let i=0;i<3;i++) om[j*3+i] = orient[i][j];
+
+  const setLight = p => {
+    gl.uniformMatrix3fv(p.u.uOrient, false, om);
+    gl.uniform3fv(p.u.uL, L); gl.uniform3fv(p.u.uLR, LR); gl.uniform3fv(p.u.uLU, LU);
+    gl.uniform1f(p.u.uLRad, meshRadius);
+  };
+
+  gl.bindVertexArray(glVao);
+  gl.enable(gl.DEPTH_TEST);
+
+  // Pass 1: depth as seen from the light.
+  gl.bindFramebuffer(gl.FRAMEBUFFER, glShadowFb);
+  gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+  gl.clear(gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1.5, 3);
+  gl.useProgram(glShadow); setLight(glShadow);
+  gl.drawArrays(gl.TRIANGLES, 0, meshCount);
+  gl.disable(gl.POLYGON_OFFSET_FILL);
+
+  // Pass 2: the view.
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, gcv.width, gcv.height);
+  gl.clearColor(0x0d/255, 0x09/255, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(glMain); setLight(glMain);
+  const d = fov / ((shape==='cube' || shape==='train') ? CAM : LCAM);
+  gl.uniform2f(glMain.u.uScale, fov*zoom/(W/2), fov*zoom/(H/2));
+  gl.uniform3f(glMain.u.uDepth, d, Math.max(0.01, d - meshRadius*1.2), d + meshRadius*1.2);
+  gl.uniform3f(glMain.u.uCam, 0, 0, -d);
+  gl.uniform1f(glMain.u.uDouble, shape==='ribbon' ? 1 : 0);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, glShadowTex);
+  gl.uniform1i(glMain.u.uShadow, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, meshCount);
+}
+
+// Little dial in the corner: where the light is, seen from the viewer's seat.
+// A filled dot is a light in front of the object, a ring one behind it.
+function drawLightGizmo() {
+  const L = lightVec(), r = 22, cx = 16 + r, cy = 16 + r;
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = '#7a4a00';
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, 2*Math.PI); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx-r, cy); ctx.lineTo(cx+r, cy); ctx.moveTo(cx, cy-r); ctx.lineTo(cx, cy+r); ctx.stroke();
+  const x = cx + L[0]*r, y = cy - L[1]*r;
+  ctx.beginPath(); ctx.arc(x, y, 5, 0, 2*Math.PI);
+  if (L[2] <= 0) { ctx.fillStyle = '#ffcc44'; ctx.fill(); }
+  else { ctx.strokeStyle = '#ffcc44'; ctx.lineWidth = 1.5; ctx.stroke(); }
+  ctx.fillStyle = '#7a4a00'; ctx.font = '10px Courier New, monospace';
+  ctx.fillText('LIGHT', cx + r + 6, cy + 4);
+}
+
 // ── Animation loop ─────────────────────────────────────────────────────────
 const DRAW = {cube:drawCubes, train:drawTrain, cylinder:drawCylinder,
               spiked:drawSpikedCube, torus:drawTorus, ribbon:drawRibbon,
-              loomis:drawLoomis};
+              loomis:drawLoomis, morph:drawMorph};
 
 function tick() {
   // keyboard held
@@ -937,17 +1410,32 @@ function tick() {
   }
   if (++frame%120===0) orient=orthonorm(orient);
 
-  ctx.fillStyle='#0d0900';
-  ctx.fillRect(0,0,W,H);
-  if (showGrid) drawGrid();
+  if (lightAxis) {
+    if (lightAxis==='az') lightAz+=LIGHT_STEP*lightDir;
+    else lightEl=Math.max(-1.45,Math.min(1.45,lightEl+LIGHT_STEP*lightDir));
+  }
+  if (keys.has('a')||keys.has('A')) lightAz-=LIGHT_STEP;
+  if (keys.has('d')||keys.has('D')) lightAz+=LIGHT_STEP;
+  if (keys.has('w')||keys.has('W')) lightEl=Math.min( 1.45,lightEl+LIGHT_STEP);
+  if (keys.has('s')||keys.has('S')) lightEl=Math.max(-1.45,lightEl-LIGHT_STEP);
 
-  (DRAW[shape] || drawLoomis)();
+  if (lit) {
+    ctx.clearRect(0,0,W,H);
+    renderLit();
+    if (showGrid) drawGrid();
+    drawLightGizmo();
+  } else {
+    ctx.fillStyle='#0d0900';
+    ctx.fillRect(0,0,W,H);
+    if (showGrid) drawGrid();
+    (DRAW[shape] || drawLoomis)();
+  }
 
   requestAnimationFrame(tick);
 }
 
 // ── UI actions ─────────────────────────────────────────────────────────────
-const SHAPE_NAMES = {cube:'CUBE RING', cylinder:'CYLINDER', loomis:'LOOMIS HEAD', spiked:'SPIKED CUBE', train:'CUBE TRAIN', torus:'TORUS', ribbon:'RIBBON'};
+const SHAPE_NAMES = {cube:'CUBE RING', cylinder:'CYLINDER', loomis:'LOOMIS HEAD', spiked:'SPIKED CUBE', train:'CUBE TRAIN', torus:'TORUS', ribbon:'RIBBON', morph:'ROUND TO SQUARE'};
 function toggleShapeMenu() { document.getElementById('shape-popup').classList.toggle('open'); }
 function setShape(s) {
   shape=s;
@@ -1026,6 +1514,9 @@ function resetScene() {
   } else if (shape==='torus') {
     orient=wrot(wrot(id3(),rotX(-0.5)),rotY(0.4));
     fov=400; autoSpin=false; zoom=1;
+  } else if (shape==='morph') {
+    orient=wrot(wrot(id3(),rotY(2.2)),rotX(-0.4));
+    fov=400; autoSpin=false; zoom=1;
   } else if (shape==='ribbon') {
     orient=wrot(wrot(id3(),rotX(-0.4)),rotY(0.5));
     fov=400; autoSpin=false; zoom=1;
@@ -1039,6 +1530,26 @@ function resetScene() {
 }
 
 function startMan(axis,dir) { manAxis=axis; manDir=dir; }
+function startLight(axis,dir) { lightAxis=axis; lightDir=dir; }
+function stopLight()           { lightAxis=null; }
+
+function toggleLit() {
+  if (!gl && !initGL()) {
+    const b=document.getElementById('b-lit');
+    b.textContent='N/A'; b.disabled=true;
+    b.title='Lighting needs WebGL2, which this browser does not provide.';
+    return;
+  }
+  lit=!lit;
+  syncLitUI();
+}
+function syncLitUI() {
+  const b=document.getElementById('b-lit');
+  b.textContent=lit?'ON':'OFF';
+  b.classList.toggle('active',lit);
+  document.getElementById('g-light').style.display=lit?'':'none';
+  gcv.style.visibility=lit?'visible':'hidden';
+}
 function stopMan()           { manAxis=null; }
 
 // ── Mouse / touch drag ─────────────────────────────────────────────────────
@@ -1049,6 +1560,12 @@ cv.addEventListener('mousedown',  e=>{ dragging=true; dragX=e.clientX; dragY=e.c
 window.addEventListener('mouseup',  ()=>dragging=false);
 window.addEventListener('mousemove', e=>{
   if (!dragging) return;
+  if (lit && e.shiftKey) {
+    lightAz+=(e.clientX-dragX)*0.01;
+    lightEl=Math.max(-1.45,Math.min(1.45,lightEl-(e.clientY-dragY)*0.01));
+    dragX=e.clientX; dragY=e.clientY;
+    return;
+  }
   orient=wrot(orient,rotY(-(e.clientX-dragX)*DR));
   orient=wrot(orient,rotX(-(e.clientY-dragY)*DR));
   dragX=e.clientX; dragY=e.clientY;
@@ -1128,6 +1645,7 @@ window.addEventListener('keydown', e=>{
     case '.':           if (shape==='ribbon') adjTwist(+0.5); break;
     case 'g': case 'G': toggleGrid(); break;
     case 'n': case 'N': if (shape==='ribbon') rerollRibbon(); break;
+    case 'l': case 'L': toggleLit(); break;
   }
 });
 window.addEventListener('keyup', e=>keys.delete(e.key));
