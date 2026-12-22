@@ -243,6 +243,7 @@ input:disabled { opacity: .45; }
     <section class="sec">
       <div class="sec-h"><h2>Camera &amp; scene</h2><button class="link" id="b-view-reset">Reset view</button></div>
       <div id="cam" class="group"></div>
+      <div id="screen-grid" class="group"></div>
       <div class="toggle-row"><span id="lbl-backdrop">Backdrop wall</span><button class="switch" id="sw-backdrop" role="switch" aria-checked="true" aria-labelledby="lbl-backdrop"></button></div>
     </section>
 
@@ -1134,7 +1135,7 @@ function defaultScene() {
 }
 let scene = defaultScene();
 const cam = { ...DEFAULT_CAM };
-const view = { mode: 'lit', grid: true, screenGrid: false, backdrop: true };
+const view = { mode: 'lit', grid: true, screenGrid: false, gridRows: 8, gridColor: '#2B2620', gridAlpha: 50, backdrop: true };
 let dirty = true;
 
 const objById = id => scene.objects.find(o => o.id === id);
@@ -1514,15 +1515,24 @@ function drawWire(C, xfs) {
 
 // A flat grid of square cells fixed to the screen, for measuring and copying the
 // view by eye. It is centred, with the two middle lines drawn heavier.
-const SCREEN_GRID_ROWS = 8;
+const GRID_COLORS = [
+  { name: 'Ink', color: '#2B2620' },
+  { name: 'White', color: '#FFFFFF' },
+  { name: 'Red', color: '#C8372D' },
+  { name: 'Blue', color: '#2F6FB5' },
+];
 function drawScreenGrid() {
-  const cell = H / SCREEN_GRID_ROWS;
+  const cell = H / view.gridRows, a = view.gridAlpha / 100;
+  const [r, g, b] = hexRGB(view.gridColor).map(c => Math.round(c * 255));
+  // A faint edge of the opposite tone keeps the lines readable over light and shadow.
+  // Vivid colours stand out by themselves, so theirs is fainter and doesn't muddy them.
+  const edge = 0.299*r + 0.587*g + 0.114*b < 140 ? '251,248,242' : '43,38,32';
+  const edgeA = a * (0.6 - 0.5 * (Math.max(r, g, b) - Math.min(r, g, b)) / 255);
   const stroke = (lines, width) => {
     ctx.beginPath();
     for (const [x0, y0, x1, y1] of lines) { ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); }
-    // A pale edge under the dark line keeps it readable over shadows.
-    ctx.strokeStyle = 'rgba(251,248,242,0.3)'; ctx.lineWidth = width + 1.5; ctx.stroke();
-    ctx.strokeStyle = 'rgba(43,38,32,0.5)'; ctx.lineWidth = width; ctx.stroke();
+    ctx.strokeStyle = `rgba(${edge},${edgeA})`; ctx.lineWidth = width + 1.5; ctx.stroke();
+    ctx.strokeStyle = `rgba(${r},${g},${b},${a})`; ctx.lineWidth = width; ctx.stroke();
   };
   const lines = [];
   for (let d = cell; d < W/2; d += cell) lines.push([W/2 - d, 0, W/2 - d, H], [W/2 + d, 0, W/2 + d, H]);
@@ -1786,7 +1796,7 @@ function field({ label, aria, get, set, min, max, step, color, wide, disabled })
   num.addEventListener('change', () => { show(); commit(); });
   rng.disabled = num.disabled = !!disabled;
   show();
-  liveRows.push(show);
+  liveRows.push({ num, show });
   return h('div', { class: 'frow' + (wide ? ' wide' : '') },
     h('label', { for: id, class: 'flab', style: color ? `color:${color}` : null }, label), rng, num);
 }
@@ -1797,7 +1807,7 @@ const AX = ['var(--x)', 'var(--y)', 'var(--z)'];
 
 function renderProps() {
   const box = $('props'), sel = selected();
-  box.textContent = ''; liveRows = [];
+  box.textContent = '';
   $('props-name').textContent = sel ? sel.name : '';
   if (!sel) { $('props-title').textContent = 'Properties'; box.append(h('p', { class: 'note' }, 'Select a layer to edit it.')); return; }
   const locked = sel.locked;
@@ -1862,10 +1872,36 @@ function renderCamera() {
     field({ label: 'Focal', aria: 'Focal length', get: () => cam.focal, set: v => { cam.focal = clamp(v, 200, 3000); }, min: 300, max: 2000, step: 10, wide: true }));
 }
 
+// Changing any of these turns the screen grid on, so the change is visible.
+function renderGridControls() {
+  const box = $('screen-grid');
+  box.textContent = '';
+  const set = (k, v) => { view[k] = v; if (!view.screenGrid) { view.screenGrid = true; syncView(); } touch(); };
+  const same = c => view.gridColor.toLowerCase() === c.toLowerCase();
+  const row = (k, lo, hi) => ({ get: () => view[k], set: v => set(k, clamp(Math.round(v), lo, hi)), min: lo, max: hi, wide: true });
+  box.append(
+    h('div', { class: 'group-h' }, h('span', {}, 'Screen grid')),
+    field({ label: 'Squares', aria: 'Screen grid squares, top to bottom', ...row('gridRows', 2, 40), step: 2 }),
+    field({ label: 'Strength', aria: 'Screen grid strength, percent', ...row('gridAlpha', 5, 100), step: 1 }),
+    h('div', { class: 'select-row' }, h('span', {}, 'Colour'),
+      h('div', { class: 'swatches' },
+        ...GRID_COLORS.map(c => h('button', { class: 'sw' + (same(c.color) ? ' on' : ''), style: `background:${c.color}`,
+          'aria-label': 'Grid colour ' + c.name, title: c.name, 'aria-pressed': String(same(c.color)),
+          onclick: () => { set('gridColor', c.color); renderGridControls(); } })),
+        h('label', { class: 'sw-custom', title: 'Custom colour', html: svgIcon('M12 5v14M5 12h14', 14),
+          style: GRID_COLORS.some(c => same(c.color)) ? null : `background:${view.gridColor};border:2px solid var(--ink)` },
+          h('input', { type: 'color', value: view.gridColor, 'aria-label': 'Custom grid colour',
+            oninput: e => set('gridColor', e.target.value), onchange: renderGridControls })))));
+}
+
 function renderPanel() {
   renderLayers(); renderProps(); renderCamera(); syncView(); updateStatus();
 }
-function refreshFields() { for (const f of liveRows) f(); updateStatus(); }
+function refreshFields() {
+  liveRows = liveRows.filter(f => f.num.isConnected);   // drop rows of sections that were redrawn
+  for (const f of liveRows) f.show();
+  updateStatus();
+}
 function syncView() {
   $('m-lit').classList.toggle('on', view.mode === 'lit');
   $('m-wire').classList.toggle('on', view.mode !== 'lit');
@@ -2092,6 +2128,7 @@ $('scene-name').value = scene.name;
 resize();
 if (view.mode === 'lit' && !initGL()) view.mode = 'wire';
 renderPanel();
+renderGridControls();
 commit();
 syncHistory();
 loop();
