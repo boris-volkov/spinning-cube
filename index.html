@@ -211,6 +211,7 @@ input:disabled { opacity: .45; }
         <button id="m-wire">Wireframe</button>
       </div>
       <button class="chip-btn on" id="b-grid" aria-pressed="true">Table grid</button>
+      <button class="chip-btn" id="b-screen-grid" aria-pressed="false">Screen grid</button>
     </div>
     <div id="toast" role="status"></div>
     <div id="statusbar">
@@ -248,8 +249,8 @@ input:disabled { opacity: .45; }
     <section class="sec">
       <div class="keys">
         <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move lamp · <kbd>Z</kbd>/<kbd>X</kbd> lamp near/far · <kbd>H</kbd> shadows<br>
-        <kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> orbit · <kbd>Q</kbd>/<kbd>E</kbd> turn selected · <kbd>L</kbd> shaded/wire · <kbd>G</kbd> grid<br>
-        <kbd>Ctrl</kbd>+<kbd>D</kbd> duplicate · <kbd>Del</kbd> delete · <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo · double-click a layer to rename
+        <kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> orbit · <kbd>Q</kbd>/<kbd>E</kbd> turn selected · <kbd>L</kbd> shaded/wire · <kbd>G</kbd> table grid · <kbd>F</kbd> screen grid<br>
+        <kbd>Ctrl</kbd>+<kbd>D</kbd> duplicate · <kbd>Del</kbd> delete · <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo · click empty space to deselect · double-click a layer to rename
       </div>
     </section>
   </aside>
@@ -1133,7 +1134,7 @@ function defaultScene() {
 }
 let scene = defaultScene();
 const cam = { ...DEFAULT_CAM };
-const view = { mode: 'lit', grid: true, backdrop: true };
+const view = { mode: 'lit', grid: true, screenGrid: false, backdrop: true };
 let dirty = true;
 
 const objById = id => scene.objects.find(o => o.id === id);
@@ -1511,6 +1512,25 @@ function drawWire(C, xfs) {
   }
 }
 
+// A flat grid of square cells fixed to the screen, for measuring and copying the
+// view by eye. It is centred, with the two middle lines drawn heavier.
+const SCREEN_GRID_ROWS = 8;
+function drawScreenGrid() {
+  const cell = H / SCREEN_GRID_ROWS;
+  const stroke = (lines, width) => {
+    ctx.beginPath();
+    for (const [x0, y0, x1, y1] of lines) { ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); }
+    // A pale edge under the dark line keeps it readable over shadows.
+    ctx.strokeStyle = 'rgba(251,248,242,0.3)'; ctx.lineWidth = width + 1.5; ctx.stroke();
+    ctx.strokeStyle = 'rgba(43,38,32,0.5)'; ctx.lineWidth = width; ctx.stroke();
+  };
+  const lines = [];
+  for (let d = cell; d < W/2; d += cell) lines.push([W/2 - d, 0, W/2 - d, H], [W/2 + d, 0, W/2 + d, H]);
+  for (let d = cell; d < H/2 - 0.5; d += cell) lines.push([0, H/2 - d, W, H/2 - d], [0, H/2 + d, W, H/2 + d]);
+  stroke(lines, 0.8);
+  stroke([[W/2, 0, W/2, H], [0, H/2, W, H/2]], 1.6);
+}
+
 // Selection outline, the lamp's drop line, and in wireframe the lamp itself.
 function drawOverlay(C, xfs, litMode) {
   const L = scene.light;
@@ -1562,9 +1582,11 @@ function renderFrame(overlay) {
   if (view.mode === 'lit' && gl) {
     renderLit(C, xfs);
     ctx.clearRect(0, 0, W, H);
+    if (view.screenGrid) drawScreenGrid();
     if (overlay) drawOverlay(C, xfs, true);
   } else {
     drawWire(C, xfs);
+    if (view.screenGrid) drawScreenGrid();
     if (overlay) drawOverlay(C, xfs, false);
   }
 }
@@ -1582,10 +1604,13 @@ window.addEventListener('resize', resize);
 const STORE = 'stilllife.setup.v1';
 let past = [], future = [], current = null, commitTimer = null;
 const snapshot = () => JSON.stringify(scene);
+const sansSel = s => JSON.stringify({ ...JSON.parse(s), sel: null });
 function commit() {
   clearTimeout(commitTimer);
   const s = snapshot();
   if (s === current) return;
+  // Selecting or deselecting is not an edit, so it gets no undo step of its own.
+  if (current && sansSel(s) === sansSel(current)) { current = s; return; }
   if (current) { past.push(current); if (past.length > 200) past.shift(); }
   future = []; current = s; syncHistory();
 }
@@ -1615,7 +1640,9 @@ function exportImage() {
   renderFrame(false);
   const out = document.createElement('canvas');
   out.width = cv.width; out.height = cv.height;
-  out.getContext('2d').drawImage(view.mode === 'lit' && gl ? gcv : cv, 0, 0);
+  const octx = out.getContext('2d');
+  if (view.mode === 'lit' && gl) octx.drawImage(gcv, 0, 0);
+  octx.drawImage(cv, 0, 0);            // the wireframe, or the screen grid over the shaded view
   renderFrame(true);
   out.toBlob(b => {
     const a = document.createElement('a');
@@ -1843,6 +1870,7 @@ function syncView() {
   $('m-lit').classList.toggle('on', view.mode === 'lit');
   $('m-wire').classList.toggle('on', view.mode !== 'lit');
   $('b-grid').classList.toggle('on', view.grid); $('b-grid').setAttribute('aria-pressed', String(view.grid));
+  $('b-screen-grid').classList.toggle('on', view.screenGrid); $('b-screen-grid').setAttribute('aria-pressed', String(view.screenGrid));
   $('sw-backdrop').setAttribute('aria-checked', String(view.backdrop));
   gcv.style.visibility = view.mode === 'lit' && gl ? 'visible' : 'hidden';
 }
@@ -1858,21 +1886,46 @@ function setMode(m) {
 
 // ── Viewport interaction ──────────────────────────────────────────────────
 function localXY(e) { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+const PICK_MARGIN = 4;
+// Distance along a world-space ray to the object's surface, or Infinity.
+function rayObject(pos, dir, X) {
+  const oc = [pos[0]-X.T[0], pos[1]-X.T[1], pos[2]-X.T[2]], r = X.K.rad * X.s;
+  const b = oc[0]*dir[0] + oc[1]*dir[1] + oc[2]*dir[2];
+  if (b*b - (oc[0]*oc[0] + oc[1]*oc[1] + oc[2]*oc[2] - r*r) < 0) return Infinity;   // misses the bounding sphere
+  // Bring the ray into the mesh's own space, then test each triangle (Möller-Trumbore).
+  const R = X.R, inv = v => [0,1,2].map(a => (R[0][a]*v[0] + R[1][a]*v[1] + R[2][a]*v[2]) / X.s);
+  const [ox, oy, oz] = inv(oc), [dx, dy, dz] = inv(dir), m = X.K.mesh;
+  let best = Infinity;
+  for (let i = 0; i < m.length; i += 18) {
+    const ax = m[i], ay = m[i+1], az = m[i+2];
+    const ux = m[i+6]-ax, uy = m[i+7]-ay, uz = m[i+8]-az, vx = m[i+12]-ax, vy = m[i+13]-ay, vz = m[i+14]-az;
+    const px = dy*vz - dz*vy, py = dz*vx - dx*vz, pz = dx*vy - dy*vx;
+    const det = ux*px + uy*py + uz*pz;
+    if (Math.abs(det) < 1e-12) continue;
+    const sx = ox-ax, sy = oy-ay, sz = oz-az, u = (sx*px + sy*py + sz*pz) / det;
+    if (u < 0 || u > 1) continue;
+    const qx = sy*uz - sz*uy, qy = sz*ux - sx*uz, qz = sx*uy - sy*ux, v = (dx*qx + dy*qy + dz*qz) / det;
+    if (v < 0 || u + v > 1) continue;
+    const t = (vx*qx + vy*qy + vz*qz) / det;
+    if (t > NEAR && t < best) best = t;
+  }
+  return best;
+}
 function pickAt(x, y) {
   const C = camera(), L = scene.light;
   if (L.visible) {
     const v = toView(C, [L.x, L.y, L.z]);
     if (v[2] > NEAR) { const s = toScreen(C, v); if (Math.hypot(s[0]-x, s[1]-y) < Math.max(14, C.f*BULB_R/v[2] + 6)) return 'light'; }
   }
-  let best = null;
-  for (const X of visibleXforms()) {
-    const c = xfPoint(X, [0,0,0]), v = toView(C, c);
-    if (v[2] <= NEAR) continue;
-    const s = toScreen(C, v), r = C.f * X.K.rad * X.s / v[2];
-    const d = Math.hypot(s[0]-x, s[1]-y);
-    if (d < r * 0.8 && (!best || v[2] < best.depth)) best = { id: X.o.id, depth: v[2] };
+  // The exact point first, then a few pixels around it so thin shapes are easy to grab.
+  const xfs = visibleXforms(), m = PICK_MARGIN;
+  for (const [ox, oy] of [[0,0], [m,0], [-m,0], [0,m], [0,-m]]) {
+    const d = screenRay(C, x + ox, y + oy);
+    let best = null, near = Infinity;
+    for (const X of xfs) { const t = rayObject(C.pos, d, X); if (t < near) { near = t; best = X.o.id; } }
+    if (best) return best;
   }
-  return best ? best.id : null;
+  return null;
 }
 function planeHit(C, x, y, h0) {
   const d = screenRay(C, x, y);
@@ -1893,13 +1946,13 @@ cv.addEventListener('pointerdown', e => {
     return;
   }
   const [x, y] = localXY(e), hit = pickAt(x, y);
-  drag = { type: 'orbit', x, y, moved: false };
+  drag = { type: 'orbit', x, y, x0: x, y0: y, moved: false, empty: !hit && e.button === 0 };
   if (hit) {
     if (hit !== scene.sel) select(hit);
     const item = hit === 'light' ? scene.light : objById(hit);
     if (!item.locked) {
       const C = camera(), p = planeHit(C, x, y, hit === 'light' ? item.y : 0.0);
-      drag = { type: 'move', item, x, y, moved: false, off: p ? [item.x - p[0], item.z - p[2]] : [0, 0] };
+      drag = { type: 'move', item, x, y, x0: x, y0: y, moved: false, off: p ? [item.x - p[0], item.z - p[2]] : [0, 0] };
     }
   }
   cv.classList.add('dragging');
@@ -1915,7 +1968,8 @@ cv.addEventListener('pointermove', e => {
     refreshFields(); touch(); return;
   }
   const dx = x - drag.x, dy = y - drag.y;
-  if (Math.abs(dx) + Math.abs(dy) > 2) drag.moved = true;
+  // Measured from the press, so a slow drag still counts as one and a shaky click does not.
+  if (Math.hypot(x - drag.x0, y - drag.y0) > (drag.type === 'orbit' ? PICK_MARGIN : 2)) drag.moved = true;
   if (drag.type === 'orbit') {
     cam.yaw = ((cam.yaw - dx*0.35 + 540) % 360) - 180;
     cam.pitch = clamp(cam.pitch + dy*0.3, -5, 85);
@@ -1939,6 +1993,8 @@ cv.addEventListener('pointermove', e => {
 function endDrag(e) {
   pointers.delete(e.pointerId);
   if (drag && drag.type === 'move' && drag.moved) commit();
+  // A click on empty space deselects; dragging it only orbits.
+  if (drag && drag.empty && !drag.moved && e.type === 'pointerup') select(null);
   if (pointers.size === 0) { drag = null; cv.classList.remove('dragging'); }
 }
 cv.addEventListener('pointerup', endDrag);
@@ -1963,6 +2019,7 @@ window.addEventListener('keydown', e => {
   switch (k) {
     case 'delete': case 'backspace': remove(); e.preventDefault(); break;
     case 'g': view.grid = !view.grid; syncView(); touch(); break;
+    case 'f': view.screenGrid = !view.screenGrid; syncView(); touch(); break;
     case 'l': setMode(view.mode === 'lit' ? 'wire' : 'lit'); break;
     case 'h': scene.light.shadows = !scene.light.shadows; renderProps(); touch(); commit(); break;
     case 'arrowleft': case 'arrowright': case 'arrowup': case 'arrowdown': e.preventDefault(); break;
@@ -2016,6 +2073,7 @@ $('b-new').onclick = () => {
 $('m-lit').onclick = () => setMode('lit');
 $('m-wire').onclick = () => setMode('wire');
 $('b-grid').onclick = () => { view.grid = !view.grid; syncView(); touch(); };
+$('b-screen-grid').onclick = () => { view.screenGrid = !view.screenGrid; syncView(); touch(); };
 $('sw-backdrop').onclick = () => { view.backdrop = !view.backdrop; syncView(); touch(); };
 $('b-view-reset').onclick = () => { Object.assign(cam, DEFAULT_CAM); refreshFields(); touch(); };
 $('scene-name').addEventListener('input', e => { scene.name = e.target.value; });
