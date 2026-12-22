@@ -82,6 +82,7 @@ button { cursor: pointer; }
 .seg button { height: 28px; padding: 0 12px; border: 0; border-radius: 6px; background: transparent; font-size: 12px; }
 .seg button.on { background: var(--accent); color: #fff; }
 .chip-btn { height: 36px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 12px; }
+.chip-btn:disabled { opacity: .4; cursor: default; }
 .chip-btn.on { background: var(--sel); border-color: var(--line-2); }
 
 #statusbar {
@@ -97,6 +98,23 @@ button { cursor: pointer; }
   opacity: 0; transition: opacity .2s; pointer-events: none;
 }
 #toast.show { opacity: 1; }
+
+/* value scale: black to white, with a marker at the tone under the pointer */
+#vscale {
+  position: absolute; right: 14px; top: 62px; bottom: 50px; max-height: 460px; width: 66px; z-index: 2;
+  display: flex; flex-direction: column; gap: 14px; padding: 10px 10px 16px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  pointer-events: none;
+}
+#vscale[hidden] { display: none; }
+#v-num { font-family: var(--mono); font-size: 15px; font-weight: 500; text-align: center; line-height: 1.2; }
+#v-swatch { display: flex; height: 22px; margin-top: 6px; border: 1px solid var(--line-2); border-radius: 4px; overflow: hidden; }
+#v-swatch i { flex: 1; }
+#v-bar { flex: 1; position: relative; margin: 0 14px 0 18px; border-radius: 2px; box-shadow: 0 0 0 1px var(--line-2); }
+#v-bar span { position: absolute; right: 100%; margin-right: 5px; transform: translateY(50%); font: 10px/1 var(--mono); color: var(--muted); }
+#v-mark { position: absolute; left: 0; right: 0; height: 0; }
+#v-mark::before { content: ''; position: absolute; left: -2px; right: -2px; top: -2.5px; height: 5px; background: var(--ink); border: 1px solid #fff; }
+#v-mark::after { content: ''; position: absolute; left: 100%; margin-left: 3px; top: -6px; border: 6px solid transparent; border-left-width: 0; border-right: 9px solid var(--ink); }
 
 /* ── Panel ── */
 #panel {
@@ -174,6 +192,7 @@ input:disabled { opacity: .45; }
   #scene-name { width: 140px; }
   .hide-sm { display: none !important; }
   #statusbar .hint { display: none; }
+  #vscale { top: 106px; }
 }
 @media (max-width: 560px) {
   #topbar { gap: 8px; padding: 0 10px; }
@@ -212,6 +231,14 @@ input:disabled { opacity: .45; }
       </div>
       <button class="chip-btn on" id="b-grid" aria-pressed="true">Table grid</button>
       <button class="chip-btn" id="b-screen-grid" aria-pressed="false">Screen grid</button>
+      <button class="chip-btn on" id="b-values" aria-pressed="true" title="Show how light or dark the spot under the pointer is (V)">Value scale</button>
+    </div>
+    <div id="vscale" role="group" aria-label="Value scale, 0 black to 10 white">
+      <div>
+        <div id="v-num">–</div>
+        <div id="v-swatch"><i id="v-col"></i><i id="v-grey"></i></div>
+      </div>
+      <div id="v-bar"><div id="v-mark" hidden></div></div>
     </div>
     <div id="toast" role="status"></div>
     <div id="statusbar">
@@ -250,7 +277,7 @@ input:disabled { opacity: .45; }
     <section class="sec">
       <div class="keys">
         <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move lamp · <kbd>Z</kbd>/<kbd>X</kbd> lamp near/far · <kbd>H</kbd> shadows<br>
-        <kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> orbit · <kbd>Q</kbd>/<kbd>E</kbd> turn selected · <kbd>L</kbd> shaded/wire · <kbd>G</kbd> table grid · <kbd>F</kbd> screen grid<br>
+        <kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> orbit · <kbd>Q</kbd>/<kbd>E</kbd> turn selected · <kbd>L</kbd> shaded/wire · <kbd>G</kbd> table grid · <kbd>F</kbd> screen grid · <kbd>V</kbd> value scale<br>
         <kbd>Ctrl</kbd>+<kbd>D</kbd> duplicate · <kbd>Del</kbd> delete · <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo · click empty space to deselect · double-click a layer to rename
       </div>
     </section>
@@ -1135,7 +1162,7 @@ function defaultScene() {
 }
 let scene = defaultScene();
 const cam = { ...DEFAULT_CAM };
-const view = { mode: 'lit', grid: true, screenGrid: false, gridRows: 8, gridColor: '#2B2620', gridAlpha: 50, backdrop: true };
+const view = { mode: 'lit', grid: true, screenGrid: false, gridRows: 8, gridColor: '#2B2620', gridAlpha: 50, values: true, backdrop: true };
 let dirty = true;
 
 const objById = id => scene.objects.find(o => o.id === id);
@@ -1346,7 +1373,7 @@ function glBuffer(data) {
 }
 
 function initGL() {
-  const g = gcv.getContext('webgl2', { antialias: true });
+  const g = gcv.getContext('webgl2', { antialias: true, preserveDrawingBuffer: true });
   if (!g) return false;
   gl = g;
   try {
@@ -1609,6 +1636,46 @@ function resize() {
   dirty = true;
 }
 window.addEventListener('resize', resize);
+
+// ── Value scale ───────────────────────────────────────────────────────────
+// A value is perceived lightness (CIE L*) over 10: 0 is black, 10 is white, and
+// equal steps look equally far apart.
+let probe = null, probeDirty = false;      // the pointer's spot in the stage, in CSS px
+const srgbToLin = c => c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+const linToSrgb = c => c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1/2.4) - 0.055;
+const lumToValue = Y => (Y > 216/24389 ? 116 * Math.cbrt(Y) - 16 : Y * 24389/27) / 10;
+const valueToLum = v => v > 0.8 ? Math.pow((v*10 + 16) / 116, 3) : v * 10 * 27/24389;
+const valueGrey = v => { const g = Math.round(255 * linToSrgb(valueToLum(v))); return `rgb(${g},${g},${g})`; };
+
+// The shaded picture's colour around the probe. The median of a small patch skips
+// the table's thin grid lines and doesn't blend the two sides of an edge.
+function sampleProbe() {
+  const n = Math.round(5 * DPR), at = (v, size) => clamp(Math.round(v * DPR - n/2), 0, size - n);
+  const px = new Uint8Array(n * n * 4);
+  gl.readPixels(at(probe[0], gcv.width), gcv.height - n - at(probe[1], gcv.height), n, n, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  const spots = [];
+  for (let i = 0; i < px.length; i += 4) {
+    const [r, g, b] = [px[i], px[i+1], px[i+2]].map(c => srgbToLin(c / 255));
+    spots.push({ Y: 0.2126*r + 0.7152*g + 0.0722*b, rgb: `rgb(${px[i]},${px[i+1]},${px[i+2]})` });
+  }
+  return spots.sort((a, b) => a.Y - b.Y)[spots.length >> 1];
+}
+function updateValueScale() {
+  probeDirty = false;
+  if ($('vscale').hidden) return;
+  const s = probe && sampleProbe(), v = s && lumToValue(s.Y);
+  $('v-num').textContent = s ? v.toFixed(1) : '–';
+  $('v-col').style.background = s ? s.rgb : '';
+  $('v-grey').style.background = s ? valueGrey(v) : '';
+  $('v-mark').hidden = !s;
+  if (s) $('v-mark').style.bottom = v * 10 + '%';
+}
+function buildValueScale() {
+  const steps = [...Array(11).keys()];
+  $('v-bar').style.background = `linear-gradient(to top, ${steps.map(valueGrey).join(', ')})`;
+  for (const v of steps) $('v-bar').append(h('span', { style: `bottom:${v*10}%` }, String(v)));
+}
+function setProbe(p) { probe = p; probeDirty = true; }
 
 // ── History, saving ───────────────────────────────────────────────────────
 const STORE = 'stilllife.setup.v1';
@@ -1907,8 +1974,13 @@ function syncView() {
   $('m-wire').classList.toggle('on', view.mode !== 'lit');
   $('b-grid').classList.toggle('on', view.grid); $('b-grid').setAttribute('aria-pressed', String(view.grid));
   $('b-screen-grid').classList.toggle('on', view.screenGrid); $('b-screen-grid').setAttribute('aria-pressed', String(view.screenGrid));
+  const lit = view.mode === 'lit' && !!gl;       // a wireframe has no shading to read
+  $('b-values').classList.toggle('on', view.values && lit); $('b-values').setAttribute('aria-pressed', String(view.values && lit));
+  $('b-values').disabled = !lit;
+  $('vscale').hidden = !(view.values && lit);
+  probeDirty = true;
   $('sw-backdrop').setAttribute('aria-checked', String(view.backdrop));
-  gcv.style.visibility = view.mode === 'lit' && gl ? 'visible' : 'hidden';
+  gcv.style.visibility = lit ? 'visible' : 'hidden';
 }
 function updateStatus() {
   const s = selected();
@@ -1976,6 +2048,7 @@ const pointers = new Map();
 cv.addEventListener('pointerdown', e => {
   cv.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, localXY(e));
+  setProbe(localXY(e));
   if (pointers.size === 2) {               // pinch to zoom
     const [a, b] = [...pointers.values()];
     drag = { type: 'pinch', d0: Math.hypot(b[0]-a[0], b[1]-a[1]), dist0: cam.dist };
@@ -1995,6 +2068,7 @@ cv.addEventListener('pointerdown', e => {
 });
 cv.addEventListener('pointermove', e => {
   const [x, y] = localXY(e);
+  setProbe([x, y]);
   if (pointers.has(e.pointerId)) pointers.set(e.pointerId, [x, y]);
   if (!drag) { cv.classList.toggle('over', !!pickAt(x, y)); return; }
   if (drag.type === 'pinch') {
@@ -2035,6 +2109,8 @@ function endDrag(e) {
 }
 cv.addEventListener('pointerup', endDrag);
 cv.addEventListener('pointercancel', endDrag);
+// A finger has to lift to show what it touched, so only a mouse or pen clears the reading.
+cv.addEventListener('pointerleave', e => { if (e.pointerType !== 'touch') setProbe(null); });
 cv.addEventListener('wheel', e => {
   cam.dist = clamp(cam.dist * Math.exp(e.deltaY * 0.0012), 2.5, 40);
   refreshFields(); touch(); e.preventDefault();
@@ -2056,6 +2132,7 @@ window.addEventListener('keydown', e => {
     case 'delete': case 'backspace': remove(); e.preventDefault(); break;
     case 'g': view.grid = !view.grid; syncView(); touch(); break;
     case 'f': view.screenGrid = !view.screenGrid; syncView(); touch(); break;
+    case 'v': $('b-values').click(); break;
     case 'l': setMode(view.mode === 'lit' ? 'wire' : 'lit'); break;
     case 'h': scene.light.shadows = !scene.light.shadows; renderProps(); touch(); commit(); break;
     case 'arrowleft': case 'arrowright': case 'arrowup': case 'arrowdown': e.preventDefault(); break;
@@ -2110,6 +2187,7 @@ $('m-lit').onclick = () => setMode('lit');
 $('m-wire').onclick = () => setMode('wire');
 $('b-grid').onclick = () => { view.grid = !view.grid; syncView(); touch(); };
 $('b-screen-grid').onclick = () => { view.screenGrid = !view.screenGrid; syncView(); touch(); };
+$('b-values').onclick = () => { view.values = !view.values; syncView(); };
 $('sw-backdrop').onclick = () => { view.backdrop = !view.backdrop; syncView(); touch(); };
 $('b-view-reset').onclick = () => { Object.assign(cam, DEFAULT_CAM); refreshFields(); touch(); };
 $('scene-name').addEventListener('input', e => { scene.name = e.target.value; });
@@ -2118,11 +2196,13 @@ $('scene-name').addEventListener('keydown', e => { if (e.key === 'Enter') e.targ
 
 function loop() {
   heldKeys();
-  if (dirty) { dirty = false; renderFrame(true); }
+  if (dirty) { dirty = false; renderFrame(true); probeDirty = true; }
+  if (probeDirty) updateValueScale();
   requestAnimationFrame(loop);
 }
 
 // ── Init ──────────────────────────────────────────────────────────────────
+buildValueScale();
 loadSetup();
 $('scene-name').value = scene.name;
 resize();
