@@ -447,12 +447,13 @@ function buildCylinder() {
 }
 
 // ── Spiked cube ───────────────────────────────────────────────────────────
-const SPK_SEGS = 12, SPK_R = 0.42, SPK_H = 0.9;
+const SPK_SEGS = 12;
 let spkEdges = [], spkScale = 1;
 
-function buildSpikedCube() {
+// Spike radius R and height L, for a cube of half-size 1.
+function buildSpikedCube(R, L) {
   const S = 1.0;
-  spkScale = (H * 0.20) / ((S + SPK_H) * LCAM);
+  spkScale = (H * 0.20) / ((S + L) * LCAM);
   spkEdges = [];
   function addE(a, b, t) {
     const sc = spkScale;
@@ -473,16 +474,16 @@ function buildSpikedCube() {
     {c:[-S,0,0], n:[-1,0,0], u:[0,0,1],  v:[0,1,0]},
   ];
   for (const {c, n, u, v} of faces) {
-    const tip = [c[0]+n[0]*SPK_H, c[1]+n[1]*SPK_H, c[2]+n[2]*SPK_H];
+    const tip = [c[0]+n[0]*L, c[1]+n[1]*L, c[2]+n[2]*L];
     const base = [], tips = [];
     for (let i = 0; i < SPK_SEGS; i++) {
       const a=2*Math.PI*i/SPK_SEGS, co=Math.cos(a), si=Math.sin(a);
-      base.push([c[0]+co*u[0]*SPK_R+si*v[0]*SPK_R,
-                 c[1]+co*u[1]*SPK_R+si*v[1]*SPK_R,
-                 c[2]+co*u[2]*SPK_R+si*v[2]*SPK_R]);
-      tips.push([tip[0]+co*u[0]*SPK_R+si*v[0]*SPK_R,
-                 tip[1]+co*u[1]*SPK_R+si*v[1]*SPK_R,
-                 tip[2]+co*u[2]*SPK_R+si*v[2]*SPK_R]);
+      base.push([c[0]+co*u[0]*R+si*v[0]*R,
+                 c[1]+co*u[1]*R+si*v[1]*R,
+                 c[2]+co*u[2]*R+si*v[2]*R]);
+      tips.push([tip[0]+co*u[0]*R+si*v[0]*R,
+                 tip[1]+co*u[1]*R+si*v[1]*R,
+                 tip[2]+co*u[2]*R+si*v[2]*R]);
     }
     for (let i = 0; i < SPK_SEGS; i++) {
       const j=(i+1)%SPK_SEGS;
@@ -837,31 +838,15 @@ function meshScaled(m, sc) {
 }
 
 const MESH = {
-  cube() {
-    const m = [], r = ringR(nCubes);
-    for (let ci=0; ci<nCubes; ci++) {
-      const a = 2*Math.PI*ci/nCubes;
-      meshBox(m, rotY(-a), [r*Math.cos(a), 0, r*Math.sin(a)], 1);
-    }
-    return m;
-  },
-  train() {
-    const m = [];
-    for (let ci=0; ci<nCubes; ci++) {
-      const t = 2*Math.PI*ci/nCubes;
-      meshBox(m, trainMat(t), trainPath(t), 0.35);
-    }
-    return m;
-  },
   cylinder() {
     const m = [];
     meshCyl(m, [0,-1.5,0], [0,1,0], [1,0,0], [0,0,1], 1, 3, 96, true, true);
     return meshScaled(m, cylScale);
   },
-  spiked() {
+  spiked(R, L) {
     const m = [];
     meshBox(m, id3(), [0,0,0], 1);
-    for (const {n,u,v} of CUBE_FACES) meshCyl(m, n, n, u, v, SPK_R, SPK_H, 48, false, true);
+    for (const {n,u,v} of CUBE_FACES) meshCyl(m, n, n, u, v, R, L, 48, false, true);
     return meshScaled(m, spkScale);
   },
   torus() {
@@ -954,7 +939,6 @@ const ctx = cv.getContext('2d');
 const gcv = $('gl');
 const stage = $('stage');
 let W = 0, H = 0, DPR = 1;
-let nCubes = 6;
 const D2R = Math.PI / 180;
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
@@ -991,6 +975,41 @@ function cubeEdges(R, at, s, out) {
 function circleEdges(out, n, at) {      // at(t) → point on a closed loop
   for (let i = 0; i < n; i++) out.push({ a: at(2*Math.PI*i/n), b: at(2*Math.PI*(i+1)/n) });
 }
+// n boxes of half-size s spread around a loop; place(t) → [rotation, centre].
+function boxShape(n, place, s) {
+  const m = [], e = [];
+  for (let i = 0; i < n; i++) {
+    const [R, at] = place(2*Math.PI*i/n);
+    meshBox(m, R, at, s); cubeEdges(R, at, s, e);
+  }
+  return { m, e };
+}
+
+// Settings of the compound shapes. An object keeps its own values in
+// o.opts[kind]; anything it has not set falls back to `def`.
+const boxOpts = (count, max) => ({ title: 'Boxes', rows: [
+  { key: 'count', label: 'Count', aria: 'Number of boxes', def: count, min: 2, max },
+  { key: 'size', label: 'Size %', aria: 'Box size, percent of normal', def: 100, min: 30, max: 120 },
+  { key: 'tilt', label: 'Tilt °', aria: 'Box tilt, degrees', def: 0, min: 0, max: 90 },
+] });
+const KIND_OPTS = {
+  ring: boxOpts(6, 24),
+  train: boxOpts(24, 60),
+  spiked: { title: 'Spikes', unit: '% of cube side', rows: [
+    { key: 'length', label: 'Length', aria: 'Spike length, percent of cube side', def: 45, min: 5, max: 150 },
+    { key: 'width', label: 'Width', aria: 'Spike width, percent of cube side', def: 42, min: 5, max: 95 },
+  ] },
+};
+function shapeOpts(o) {
+  const own = (o.opts && o.opts[o.kind]) || {}, p = {};
+  for (const { key, def, min, max } of KIND_OPTS[o.kind]?.rows || [])
+    p[key] = Number.isFinite(own[key]) ? clamp(Math.round(own[key]), min, max) : def;
+  return p;
+}
+function setShapeOpt(o, key, v) {
+  o.opts = { ...o.opts, [o.kind]: { ...shapeOpts(o), [key]: v } };
+}
+
 const RAW = {
   cube() {
     const m = [], e = [];
@@ -1021,7 +1040,12 @@ const RAW = {
   cylinder() { buildCylinder();   return { m: MESH.cylinder(), e: cylEdges }; },
   torus()    { buildTorus();      return { m: MESH.torus(),    e: torEdges }; },
   loomis()   { buildLoomis();     return { m: MESH.loomis(),   e: lEdges }; },
-  spiked()   { buildSpikedCube(); return { m: MESH.spiked(),   e: spkEdges }; },
+  spiked(p) {
+    // Percent of the cube's side, which is 2 here.
+    const R = p.width/100, L = p.length/50;
+    buildSpikedCube(R, L);
+    return { m: MESH.spiked(R, L), e: spkEdges };
+  },
   morph()    { buildMorph();      return { m: MESH.morph(),    e: morEdges }; },
   ribbon() {
     buildRibbon();
@@ -1029,27 +1053,26 @@ const RAW = {
     for (const q of ribQuads) { e.push({ a: q.aL, b: q.bL }, { a: q.aR, b: q.bR }); if (q.rung) e.push({ a: q.aL, b: q.aR }); }
     return { m: MESH.ribbon(), e };
   },
-  ring() {
-    nCubes = 6;
-    const e = [], r = ringR(6);
-    for (let ci = 0; ci < 6; ci++) { const a = 2*Math.PI*ci/6; cubeEdges(rotY(-a), [r*Math.cos(a), 0, r*Math.sin(a)], 1, e); }
-    return { m: MESH.cube(), e };
+  ring(p) {
+    const r = ringR(p.count);
+    return boxShape(p.count, a => [mul3(rotY(-a), rotZ(p.tilt*D2R)), [r*Math.cos(a), 0, r*Math.sin(a)]], p.size/100);
   },
-  train() {
-    nCubes = 24;
-    const e = [];
-    for (let ci = 0; ci < 24; ci++) { const t = 2*Math.PI*ci/24; cubeEdges(trainMat(t), trainPath(t), 0.35, e); }
-    return { m: MESH.train(), e };
+  train(p) {
+    return boxShape(p.count, t => [mul3(trainMat(t), rotZ(p.tilt*D2R)), trainPath(t)], 0.35*p.size/100);
   },
 };
 
 // Built on first use, then centred and scaled so the longest side is 1 unit.
-const kinds = {};
-function getKind(k) {
-  if (kinds[k]) return kinds[k];
+// Objects with the same shape and settings share one build.
+const kinds = new Map(), KINDS_MAX = 40;
+const kindKey = o => o.kind + JSON.stringify(shapeOpts(o));
+function getKind(o) {
+  const key = kindKey(o);
+  if (kinds.has(key)) return kinds.get(key);
+  if (kinds.size >= KINDS_MAX) pruneKinds();
   const sW = W, sH = H;
   if (!H) { W = 1200; H = 800; }      // some builders size themselves to the screen
-  const { m, e } = (RAW[k] || RAW.cube)();
+  const { m, e } = (RAW[o.kind] || RAW.cube)(shapeOpts(o));
   W = sW; H = sH;
   const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < m.length; i += 6)
@@ -1065,11 +1088,22 @@ function getKind(k) {
     rad = Math.max(rad, Math.hypot(mesh[i], mesh[i+1], mesh[i+2]));
     if (vi % step === 0) samp.push([mesh[i], mesh[i+1], mesh[i+2]]);
   }
-  return kinds[k] = {
+  const K = {
     mesh, count: m.length / 6, samp, rad, vbo: null,
     edges: e.map(({ a, b }) => ({ a: N(a), b: N(b) })),
     half: [0,1,2].map(a => (hi[a] - lo[a]) / 2 * k2),
   };
+  kinds.set(key, K);
+  return K;
+}
+// Dragging a slider builds a shape per step; drop the ones nothing uses.
+function pruneKinds() {
+  const used = new Set(scene.objects.map(kindKey));
+  for (const [key, K] of kinds) {
+    if (used.has(key)) continue;
+    if (K.vbo) { gl.deleteVertexArray(K.vbo.vao); gl.deleteBuffer(K.vbo.buf); }
+    kinds.delete(key);
+  }
 }
 
 // ── Scene state ───────────────────────────────────────────────────────────
@@ -1110,7 +1144,7 @@ const touch = () => { dirty = true; };
 // An object's y is the height of its lowest point above the table, so y = 0
 // sits it on the table whatever way it has been turned.
 function objXform(o) {
-  const K = getKind(o.kind);
+  const K = getKind(o);
   const R = mul3(rotY(o.ry*D2R), mul3(rotX(o.rx*D2R), rotZ(o.rz*D2R)));
   let minY = Infinity;
   for (const p of K.samp) { const y = R[1][0]*p[0] + R[1][1]*p[1] + R[1][2]*p[2]; if (y < minY) minY = y; }
@@ -1300,12 +1334,13 @@ void main() {}`;
 
 function glBuffer(data) {
   const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
-  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
   gl.bufferData(gl.ARRAY_BUFFER, data instanceof Float32Array ? data : new Float32Array(data), gl.STATIC_DRAW);
   gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
   gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
   gl.bindVertexArray(null);
-  return { vao, count: data.length / 6 };
+  return { vao, buf, count: data.length / 6 };
 }
 
 function initGL() {
@@ -1613,7 +1648,7 @@ function duplicate() {
   const src = objById(scene.sel);
   if (!src) return;
   const id = 'o' + scene.n++;
-  scene.objects.push({ ...src, id, name: src.name + ' copy', x: src.x + 0.8, locked: false });
+  scene.objects.push({ ...structuredClone(src), id, name: src.name + ' copy', x: src.x + 0.8, locked: false });
   scene.order.splice(scene.order.indexOf(src.id), 0, id);
   scene.sel = id; renderPanel(); touch(); commit();
 }
@@ -1758,12 +1793,16 @@ function renderProps() {
     return;
   }
   $('props-title').textContent = 'Transform';
-  const kindSel = h('select', { id: 'p-kind', disabled: locked, onchange: e => { sel.kind = e.target.value; renderLayers(); touch(); commit(); } });
+  const kindSel = h('select', { id: 'p-kind', disabled: locked, onchange: e => { sel.kind = e.target.value; renderPanel(); $('p-kind').focus(); touch(); commit(); } });
   for (const [k, lab] of Object.entries(KIND_LABEL)) kindSel.append(h('option', { value: k, selected: k === sel.kind }, lab));
   const custom = h('input', { type: 'color', value: sel.color, 'aria-label': 'Custom colour', disabled: locked,
     oninput: e => { sel.color = e.target.value; touch(); renderLayers(); }, onchange: () => { renderProps(); commit(); } });
+  const opts = KIND_OPTS[sel.kind];
   box.append(
     h('div', { class: 'select-row' }, h('label', { for: 'p-kind' }, 'Shape'), kindSel),
+    ...(opts ? [group(opts.title, opts.unit || '', ...opts.rows.map(({ key, label, aria, min, max }) =>
+      field({ label, aria, min, max, step: 1, wide: true, disabled: locked,
+        get: () => shapeOpts(sel)[key], set: v => setShapeOpt(sel, key, v) })))] : []),
     group('Position', 'units',
       field({ label: 'X', aria: 'Position X', ...num('x'), min: -6, max: 6, step: 0.05, color: AX[0], disabled: locked }),
       field({ label: 'Y', aria: 'Height above the table', ...num('y', 0), min: 0, max: 5, step: 0.05, color: AX[1], disabled: locked }),
