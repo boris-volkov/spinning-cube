@@ -76,6 +76,7 @@ button { cursor: pointer; }
 #cv { z-index: 1; cursor: grab; touch-action: none; }
 #cv.dragging { cursor: grabbing; }
 #cv.over { cursor: move; }
+#cv.drawing { cursor: crosshair; }
 
 .overlay-tools { position: absolute; top: 14px; left: 14px; z-index: 2; display: flex; gap: 8px; flex-wrap: wrap; }
 .seg { display: flex; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 3px; gap: 2px; }
@@ -245,6 +246,7 @@ input:disabled { opacity: .45; }
       </div>
       <button class="chip-btn on" id="b-grid" aria-pressed="true">Table grid</button>
       <button class="chip-btn" id="b-screen-grid" aria-pressed="false">Screen grid</button>
+      <button class="chip-btn" id="b-frame" aria-pressed="false" title="Look through a window cut in a sheet of paper (M)">Viewfinder</button>
       <button class="chip-btn on" id="b-values" aria-pressed="true" title="Show how light or dark the spot under the pointer is (V)">Value scale</button>
       <button class="chip-btn on" id="b-axes" aria-pressed="true" title="Show which way x, y and z point from here (C)">Axes</button>
     </div>
@@ -258,7 +260,7 @@ input:disabled { opacity: .45; }
     <svg id="axes" viewBox="-54 -54 108 108" role="img" aria-label="Directions of the x, y and z axes from the current view"></svg>
     <div id="toast" role="status"></div>
     <div id="statusbar">
-      <span class="hint">Drag to orbit · Scroll to zoom · Drag an object or the lamp to move it · Shift-drag moves it up or down</span>
+      <span class="hint" id="hint">Drag to orbit · Scroll to zoom · Drag an object or the lamp to move it · Shift-drag moves it up or down</span>
       <span id="status"></span>
     </div>
   </main>
@@ -287,6 +289,7 @@ input:disabled { opacity: .45; }
       <div class="sec-h"><h2>Camera &amp; scene</h2><button class="link" id="b-view-reset">Reset view</button></div>
       <div id="cam" class="group"></div>
       <div id="screen-grid" class="group"></div>
+      <div id="viewfinder" class="group"></div>
       <div class="toggle-row"><span id="lbl-backdrop">Backdrop wall</span><button class="switch" id="sw-backdrop" role="switch" aria-checked="true" aria-labelledby="lbl-backdrop"></button></div>
     </section>
 
@@ -295,6 +298,7 @@ input:disabled { opacity: .45; }
         <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move lamp · <kbd>Z</kbd>/<kbd>X</kbd> lamp near/far · <kbd>H</kbd> shadows<br>
         <kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> orbit · <kbd>Q</kbd>/<kbd>E</kbd> turn selected · <kbd>L</kbd> shaded/wire · <kbd>G</kbd> table grid · <kbd>F</kbd> screen grid · <kbd>V</kbd> value scale · <kbd>C</kbd> axes<br>
         <kbd>Ctrl</kbd>+<kbd>D</kbd> duplicate · <kbd>Del</kbd> delete · <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo · click empty space to deselect · double-click a layer to rename
+        <br><kbd>M</kbd> viewfinder · drag its paper to slide it, its edges to resize
       </div>
     </section>
   </aside>
@@ -1584,6 +1588,92 @@ function drawScreenGrid() {
   stroke([[W/2, 0, W/2, H], [0, H/2, W, H/2]], 1.6);
 }
 
+// ── Viewfinder ────────────────────────────────────────────────────────────
+// A sheet of paper over the view with a rectangle cut out of it. The window is
+// stored from the middle of the view in units of its height, as the camera
+// scales, so it keeps framing the same thing when the browser is resized.
+Object.assign(view, { framed: false, frame: null, paper: '#F4F1EA' });
+const PAPER_COLORS = [
+  { name: 'White paper', color: '#F4F1EA' },
+  { name: 'Middle grey', color: '#777777' },
+  { name: 'Black', color: '#1B1916' },
+];
+const FRAME_MIN = 16;                      // smallest window side, in CSS px
+let drawingFrame = false;                  // waiting for a new window to be dragged out
+// The window in CSS px, kept on the stage, or null when there is no paper up.
+function frameRect() {
+  const f = view.frame;
+  if (!f || !view.framed || drawingFrame) return null;
+  const w = Math.min(f.w*H, W), h = Math.min(f.h*H, H);
+  return { x: clamp(W/2 + f.x*H, 0, W - w), y: clamp(H/2 + f.y*H, 0, H - h), w, h };
+}
+function setFrame(r) { view.frame = { x: (r.x - W/2)/H, y: (r.y - H/2)/H, w: r.w/H, h: r.h/H }; }
+const onPaper = ([x, y]) => { const r = frameRect(); return !!r && (x < r.x || y < r.y || x > r.x + r.w || y > r.y + r.h); };
+// Which edges of the window a point is close enough to grab, as -1, 0 or 1 each way.
+function frameEdge([x, y], reach) {
+  const r = frameRect();
+  if (!r || x < r.x - reach || y < r.y - reach || x > r.x + r.w + reach || y > r.y + r.h + reach) return null;
+  const side = (v, lo, size) => {
+    const a = Math.abs(v - lo), b = Math.abs(v - lo - size);
+    return Math.min(a, b) > reach ? 0 : a < b ? -1 : 1;
+  };
+  const ex = side(x, r.x, r.w), ey = side(y, r.y, r.h);
+  return ex || ey ? [ex, ey] : null;
+}
+function drawPaper() {
+  const draft = drag && drag.type === 'draw' ? drag.rect : null, r = draft || frameRect();
+  if (!r) return;
+  ctx.save();
+  ctx.globalAlpha = draft ? 0.7 : 1;       // see-through while drawing, to judge what to include
+  ctx.fillStyle = view.paper;
+  ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.rect(r.x, r.y, r.w, r.h); ctx.fill('evenodd');
+  ctx.restore();
+}
+function startDrawing() {
+  drawingFrame = true; syncView(); touch();
+  toast('Drag across the picture to draw the frame');
+}
+function toggleFrame() {
+  if (drawingFrame) drawingFrame = false;
+  else if (!view.framed && !view.frame) { startDrawing(); return; }
+  else view.framed = !view.framed;
+  syncView(); touch();
+}
+// Starts a drag of the viewfinder at a press, or returns null if it isn't on it.
+function frameDrag(p, touchInput) {
+  if (drawingFrame) return { type: 'draw', from: p, rect: null };
+  const edge = frameEdge(p, touchInput ? 14 : 6);
+  return edge || onPaper(p) ? { type: 'paper', from: p, edge, start: frameRect() } : null;
+}
+function moveFrameDrag([x, y]) {
+  const [x0, y0] = drag.from;
+  if (drag.type === 'draw') {
+    const x1 = clamp(x, 0, W), y1 = clamp(y, 0, H);
+    drag.rect = { x: Math.min(x0, x1), y: Math.min(y0, y1), w: Math.abs(x1 - x0), h: Math.abs(y1 - y0) };
+    return;
+  }
+  const s = drag.start, dx = x - x0, dy = y - y0;
+  if (!drag.edge) { setFrame({ ...s, x: clamp(s.x + dx, 0, W - s.w), y: clamp(s.y + dy, 0, H - s.h) }); return; }
+  // Moves the held side of one axis and leaves the other side where it is.
+  const pull = (side, lo, size, d, max) => {
+    const hi = lo + size;
+    if (side < 0) { const v = clamp(lo + d, 0, hi - FRAME_MIN); return [v, hi - v]; }
+    return side > 0 ? [lo, clamp(hi + d, lo + FRAME_MIN, max) - lo] : [lo, size];
+  };
+  const [nx, w] = pull(drag.edge[0], s.x, s.w, dx, W), [ny, h] = pull(drag.edge[1], s.y, s.h, dy, H);
+  setFrame({ x: nx, y: ny, w, h });
+}
+// A click or a sliver is not a window, so drawing goes on until there is a usable one.
+function finishDrawing(r) {
+  if (!r || r.w < FRAME_MIN || r.h < FRAME_MIN) return;
+  setFrame(r); view.framed = true; drawingFrame = false; syncView();
+}
+function frameCursor(p) {
+  const e = frameEdge(p, 6);
+  if (e) return !e[1] ? 'ew-resize' : !e[0] ? 'ns-resize' : e[0] === e[1] ? 'nwse-resize' : 'nesw-resize';
+  return onPaper(p) ? 'move' : '';
+}
+
 // Selection outline, the lamp's drop line, and in wireframe the lamp itself.
 function drawOverlay(C, xfs, litMode) {
   const L = scene.light;
@@ -1642,6 +1732,7 @@ function renderFrame(overlay) {
     if (view.screenGrid) drawScreenGrid();
     if (overlay) drawOverlay(C, xfs, false);
   }
+  drawPaper();
 }
 
 // The x, y and z directions as the camera sees them. The lettered ends are the
@@ -1698,7 +1789,7 @@ function sampleProbe() {
 function updateValueScale() {
   probeDirty = false;
   if ($('vscale').hidden) return;
-  const s = probe && sampleProbe(), v = s && lumToValue(s.Y);
+  const s = probe && !onPaper(probe) && sampleProbe(), v = s && lumToValue(s.Y);
   $('v-num').textContent = s ? v.toFixed(1) : '–';
   $('v-col').style.background = s ? s.rgb : '';
   $('v-grey').style.background = s ? valueGrey(v) : '';
@@ -1754,7 +1845,7 @@ function exportImage() {
   out.width = cv.width; out.height = cv.height;
   const octx = out.getContext('2d');
   if (view.mode === 'lit' && gl) octx.drawImage(gcv, 0, 0);
-  octx.drawImage(cv, 0, 0);            // the wireframe, or the screen grid over the shaded view
+  octx.drawImage(cv, 0, 0);            // the wireframe, or what lies over the shaded view: screen grid, viewfinder
   renderFrame(true);
   out.toBlob(b => {
     const a = document.createElement('a');
@@ -1974,26 +2065,42 @@ function renderCamera() {
     field({ label: 'Focal', aria: 'Focal length', get: () => cam.focal, set: v => { cam.focal = clamp(v, 200, 3000); }, min: 300, max: 2000, step: 10, wide: true }));
 }
 
+// A row of colour swatches ending in a custom one. redraw shows the new choice.
+function colorRow(name, colors, value, set, redraw) {
+  const same = c => value.toLowerCase() === c.toLowerCase();
+  return h('div', { class: 'select-row' }, h('span', {}, 'Colour'),
+    h('div', { class: 'swatches' },
+      ...colors.map(c => h('button', { class: 'sw' + (same(c.color) ? ' on' : ''), style: `background:${c.color}`,
+        'aria-label': name + ' ' + c.name, title: c.name, 'aria-pressed': String(same(c.color)),
+        onclick: () => { set(c.color); redraw(); } })),
+      h('label', { class: 'sw-custom', title: 'Custom colour', html: svgIcon('M12 5v14M5 12h14', 14),
+        style: colors.some(c => same(c.color)) ? null : `background:${value};border:2px solid var(--ink)` },
+        h('input', { type: 'color', value, 'aria-label': 'Custom ' + name.toLowerCase(),
+          oninput: e => set(e.target.value), onchange: redraw }))));
+}
+
+function renderFrameControls() {
+  const box = $('viewfinder');
+  box.textContent = '';
+  // Picking a colour puts the paper back up if it was away, so the change is visible.
+  const set = c => { view.paper = c; if (view.frame && !view.framed) { view.framed = true; syncView(); } touch(); };
+  box.append(
+    h('div', { class: 'group-h' }, h('span', {}, 'Viewfinder')),
+    colorRow('Paper colour', PAPER_COLORS, view.paper, set, renderFrameControls),
+    h('div', { class: 'row2', style: 'margin-top:8px' }, h('button', { class: 'btn', onclick: startDrawing }, 'Draw a new frame')));
+}
+
 // Changing any of these turns the screen grid on, so the change is visible.
 function renderGridControls() {
   const box = $('screen-grid');
   box.textContent = '';
   const set = (k, v) => { view[k] = v; if (!view.screenGrid) { view.screenGrid = true; syncView(); } touch(); };
-  const same = c => view.gridColor.toLowerCase() === c.toLowerCase();
   const row = (k, lo, hi) => ({ get: () => view[k], set: v => set(k, clamp(Math.round(v), lo, hi)), min: lo, max: hi, wide: true });
   box.append(
     h('div', { class: 'group-h' }, h('span', {}, 'Screen grid')),
     field({ label: 'Squares', aria: 'Screen grid squares, top to bottom', ...row('gridRows', 2, 40), step: 2 }),
     field({ label: 'Strength', aria: 'Screen grid strength, percent', ...row('gridAlpha', 5, 100), step: 1 }),
-    h('div', { class: 'select-row' }, h('span', {}, 'Colour'),
-      h('div', { class: 'swatches' },
-        ...GRID_COLORS.map(c => h('button', { class: 'sw' + (same(c.color) ? ' on' : ''), style: `background:${c.color}`,
-          'aria-label': 'Grid colour ' + c.name, title: c.name, 'aria-pressed': String(same(c.color)),
-          onclick: () => { set('gridColor', c.color); renderGridControls(); } })),
-        h('label', { class: 'sw-custom', title: 'Custom colour', html: svgIcon('M12 5v14M5 12h14', 14),
-          style: GRID_COLORS.some(c => same(c.color)) ? null : `background:${view.gridColor};border:2px solid var(--ink)` },
-          h('input', { type: 'color', value: view.gridColor, 'aria-label': 'Custom grid colour',
-            oninput: e => set('gridColor', e.target.value), onchange: renderGridControls })))));
+    colorRow('Grid colour', GRID_COLORS, view.gridColor, c => set('gridColor', c), renderGridControls));
 }
 
 function renderPanel() {
@@ -2004,11 +2111,16 @@ function refreshFields() {
   for (const f of liveRows) f.show();
   updateStatus();
 }
+const HINT = $('hint').textContent;
 function syncView() {
   $('m-lit').classList.toggle('on', view.mode === 'lit');
   $('m-wire').classList.toggle('on', view.mode !== 'lit');
   $('b-grid').classList.toggle('on', view.grid); $('b-grid').setAttribute('aria-pressed', String(view.grid));
   $('b-screen-grid').classList.toggle('on', view.screenGrid); $('b-screen-grid').setAttribute('aria-pressed', String(view.screenGrid));
+  const framing = view.framed || drawingFrame;
+  $('b-frame').classList.toggle('on', framing); $('b-frame').setAttribute('aria-pressed', String(framing));
+  cv.classList.toggle('drawing', drawingFrame); cv.style.cursor = '';
+  $('hint').textContent = drawingFrame ? 'Drag across the picture to draw the frame · Esc to cancel' : HINT;
   const lit = view.mode === 'lit' && !!gl;       // a wireframe has no shading to read
   $('b-values').classList.toggle('on', view.values && lit); $('b-values').setAttribute('aria-pressed', String(view.values && lit));
   $('b-values').disabled = !lit;
@@ -2091,7 +2203,9 @@ cv.addEventListener('pointerdown', e => {
     drag = { type: 'pinch', d0: Math.hypot(b[0]-a[0], b[1]-a[1]), dist0: cam.dist };
     return;
   }
-  const [x, y] = localXY(e), hit = pickAt(x, y);
+  const [x, y] = localXY(e);
+  if (e.button === 0 && (drag = frameDrag([x, y], e.pointerType === 'touch'))) return;
+  const hit = pickAt(x, y);
   drag = { type: 'orbit', x, y, x0: x, y0: y, moved: false, empty: !hit && e.button === 0 };
   if (hit) {
     if (hit !== scene.sel) select(hit);
@@ -2107,13 +2221,18 @@ cv.addEventListener('pointermove', e => {
   const [x, y] = localXY(e);
   setProbe([x, y]);
   if (pointers.has(e.pointerId)) pointers.set(e.pointerId, [x, y]);
-  if (!drag) { cv.classList.toggle('over', !!pickAt(x, y)); return; }
+  if (!drag) {
+    if (drawingFrame) return;
+    cv.style.cursor = frameCursor([x, y]);
+    cv.classList.toggle('over', !!pickAt(x, y)); return;
+  }
   if (drag.type === 'pinch') {
     if (pointers.size < 2) return;
     const [a, b] = [...pointers.values()];
     cam.dist = clamp(drag.dist0 * drag.d0 / Math.max(1, Math.hypot(b[0]-a[0], b[1]-a[1])), 2.5, 40);
     refreshFields(); touch(); return;
   }
+  if (drag.type === 'draw' || drag.type === 'paper') { moveFrameDrag([x, y]); touch(); return; }
   const dx = x - drag.x, dy = y - drag.y;
   // Measured from the press, so a slow drag still counts as one and a shaky click does not.
   if (Math.hypot(x - drag.x0, y - drag.y0) > (drag.type === 'orbit' ? PICK_MARGIN : 2)) drag.moved = true;
@@ -2142,6 +2261,7 @@ function endDrag(e) {
   if (drag && drag.type === 'move' && drag.moved) commit();
   // A click on empty space deselects; dragging it only orbits.
   if (drag && drag.empty && !drag.moved && e.type === 'pointerup') select(null);
+  if (drag && drag.type === 'draw') { if (e.type === 'pointerup') finishDrawing(drag.rect); touch(); }
   if (pointers.size === 0) { drag = null; cv.classList.remove('dragging'); }
 }
 cv.addEventListener('pointerup', endDrag);
@@ -2169,6 +2289,8 @@ window.addEventListener('keydown', e => {
     case 'delete': case 'backspace': remove(); e.preventDefault(); break;
     case 'g': view.grid = !view.grid; syncView(); touch(); break;
     case 'f': view.screenGrid = !view.screenGrid; syncView(); touch(); break;
+    case 'm': toggleFrame(); break;
+    case 'escape': if (drawingFrame) { drag = null; toggleFrame(); } break;
     case 'v': $('b-values').click(); break;
     case 'c': $('b-axes').click(); break;
     case 'l': setMode(view.mode === 'lit' ? 'wire' : 'lit'); break;
@@ -2225,6 +2347,7 @@ $('m-lit').onclick = () => setMode('lit');
 $('m-wire').onclick = () => setMode('wire');
 $('b-grid').onclick = () => { view.grid = !view.grid; syncView(); touch(); };
 $('b-screen-grid').onclick = () => { view.screenGrid = !view.screenGrid; syncView(); touch(); };
+$('b-frame').onclick = toggleFrame;
 $('b-values').onclick = () => { view.values = !view.values; syncView(); };
 $('b-axes').onclick = () => { view.axes = !view.axes; syncView(); touch(); };
 $('sw-backdrop').onclick = () => { view.backdrop = !view.backdrop; syncView(); touch(); };
@@ -2248,6 +2371,7 @@ resize();
 if (view.mode === 'lit' && !initGL()) view.mode = 'wire';
 renderPanel();
 renderGridControls();
+renderFrameControls();
 commit();
 syncHistory();
 loop();
