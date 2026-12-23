@@ -116,6 +116,17 @@ button { cursor: pointer; }
 #v-mark::before { content: ''; position: absolute; left: -2px; right: -2px; top: -2.5px; height: 5px; background: var(--ink); border: 1px solid #fff; }
 #v-mark::after { content: ''; position: absolute; left: 100%; margin-left: 3px; top: -6px; border: 6px solid transparent; border-left-width: 0; border-right: 9px solid var(--ink); }
 
+/* axes: which way x, y and z point from the current view */
+#axes {
+  position: absolute; right: 14px; bottom: 50px; width: 108px; height: 108px; z-index: 2;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  pointer-events: none;
+}
+#axes.off { display: none; }
+#axes line { stroke-width: 2.5; stroke-linecap: round; }
+#axes text { font: 600 11px var(--mono); fill: #fff; text-anchor: middle; dominant-baseline: central; }
+#stage:has(#axes:not(.off)) #vscale { bottom: 172px; }
+
 /* ── Panel ── */
 #panel {
   width: 340px; flex-shrink: 0;
@@ -193,6 +204,9 @@ input:disabled { opacity: .45; }
   .hide-sm { display: none !important; }
   #statusbar .hint { display: none; }
   #vscale { top: 106px; }
+  /* a short stage has no room to stack the two, so the axes go beside the scale */
+  #stage:has(#axes:not(.off)) #vscale { bottom: 50px; }
+  #vscale:not([hidden]) ~ #axes { right: 88px; }
 }
 @media (max-width: 560px) {
   #topbar { gap: 8px; padding: 0 10px; }
@@ -232,6 +246,7 @@ input:disabled { opacity: .45; }
       <button class="chip-btn on" id="b-grid" aria-pressed="true">Table grid</button>
       <button class="chip-btn" id="b-screen-grid" aria-pressed="false">Screen grid</button>
       <button class="chip-btn on" id="b-values" aria-pressed="true" title="Show how light or dark the spot under the pointer is (V)">Value scale</button>
+      <button class="chip-btn on" id="b-axes" aria-pressed="true" title="Show which way x, y and z point from here (C)">Axes</button>
     </div>
     <div id="vscale" role="group" aria-label="Value scale, 0 black to 10 white">
       <div>
@@ -240,6 +255,7 @@ input:disabled { opacity: .45; }
       </div>
       <div id="v-bar"><div id="v-mark" hidden></div></div>
     </div>
+    <svg id="axes" viewBox="-54 -54 108 108" role="img" aria-label="Directions of the x, y and z axes from the current view"></svg>
     <div id="toast" role="status"></div>
     <div id="statusbar">
       <span class="hint">Drag to orbit · Scroll to zoom · Drag an object or the lamp to move it · Shift-drag moves it up or down</span>
@@ -277,7 +293,7 @@ input:disabled { opacity: .45; }
     <section class="sec">
       <div class="keys">
         <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move lamp · <kbd>Z</kbd>/<kbd>X</kbd> lamp near/far · <kbd>H</kbd> shadows<br>
-        <kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> orbit · <kbd>Q</kbd>/<kbd>E</kbd> turn selected · <kbd>L</kbd> shaded/wire · <kbd>G</kbd> table grid · <kbd>F</kbd> screen grid · <kbd>V</kbd> value scale<br>
+        <kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> orbit · <kbd>Q</kbd>/<kbd>E</kbd> turn selected · <kbd>L</kbd> shaded/wire · <kbd>G</kbd> table grid · <kbd>F</kbd> screen grid · <kbd>V</kbd> value scale · <kbd>C</kbd> axes<br>
         <kbd>Ctrl</kbd>+<kbd>D</kbd> duplicate · <kbd>Del</kbd> delete · <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo · click empty space to deselect · double-click a layer to rename
       </div>
     </section>
@@ -1162,7 +1178,7 @@ function defaultScene() {
 }
 let scene = defaultScene();
 const cam = { ...DEFAULT_CAM };
-const view = { mode: 'lit', grid: true, screenGrid: false, gridRows: 8, gridColor: '#2B2620', gridAlpha: 50, values: true, backdrop: true };
+const view = { mode: 'lit', grid: true, screenGrid: false, gridRows: 8, gridColor: '#2B2620', gridAlpha: 50, values: true, axes: true, backdrop: true };
 let dirty = true;
 
 const objById = id => scene.objects.find(o => o.id === id);
@@ -1628,6 +1644,25 @@ function renderFrame(overlay) {
   }
 }
 
+// The x, y and z directions as the camera sees them. The lettered ends are the
+// positive ones, the hollow ends negative; ends nearer the viewer are drawn
+// larger and over the ones pointing away.
+function drawAxes(C) {
+  if (!view.axes) return;
+  const ends = [];
+  AX.forEach((color, i) => {
+    for (const sign of [1, -1])
+      ends.push({ color, sign, name: 'XYZ'[i], x: 38*sign*C.V[0][i], y: -38*sign*C.V[1][i], z: sign*C.V[2][i] });
+  });
+  ends.sort((a, b) => b.z - a.z);
+  $('axes').innerHTML = ends.map(({ color, sign, name, x, y, z }) => {
+    const at = `cx="${x.toFixed(2)}" cy="${y.toFixed(2)}"`, k = 1 - 0.15*z;
+    if (sign < 0) return `<circle ${at} r="${(4*k).toFixed(2)}" style="fill:var(--panel);stroke:${color};stroke-width:1.5"/>`;
+    return `<line x2="${x.toFixed(2)}" y2="${y.toFixed(2)}" style="stroke:${color}"/>` +
+      `<circle ${at} r="${(9*k).toFixed(2)}" style="fill:${color}"/><text x="${x.toFixed(2)}" y="${y.toFixed(2)}">${name}</text>`;
+  }).join('');
+}
+
 function resize() {
   DPR = Math.min(2, window.devicePixelRatio || 1);
   W = stage.clientWidth; H = stage.clientHeight;
@@ -1979,6 +2014,8 @@ function syncView() {
   $('b-values').disabled = !lit;
   $('vscale').hidden = !(view.values && lit);
   probeDirty = true;
+  $('b-axes').classList.toggle('on', view.axes); $('b-axes').setAttribute('aria-pressed', String(view.axes));
+  $('axes').classList.toggle('off', !view.axes);
   $('sw-backdrop').setAttribute('aria-checked', String(view.backdrop));
   gcv.style.visibility = lit ? 'visible' : 'hidden';
 }
@@ -2133,6 +2170,7 @@ window.addEventListener('keydown', e => {
     case 'g': view.grid = !view.grid; syncView(); touch(); break;
     case 'f': view.screenGrid = !view.screenGrid; syncView(); touch(); break;
     case 'v': $('b-values').click(); break;
+    case 'c': $('b-axes').click(); break;
     case 'l': setMode(view.mode === 'lit' ? 'wire' : 'lit'); break;
     case 'h': scene.light.shadows = !scene.light.shadows; renderProps(); touch(); commit(); break;
     case 'arrowleft': case 'arrowright': case 'arrowup': case 'arrowdown': e.preventDefault(); break;
@@ -2188,6 +2226,7 @@ $('m-wire').onclick = () => setMode('wire');
 $('b-grid').onclick = () => { view.grid = !view.grid; syncView(); touch(); };
 $('b-screen-grid').onclick = () => { view.screenGrid = !view.screenGrid; syncView(); touch(); };
 $('b-values').onclick = () => { view.values = !view.values; syncView(); };
+$('b-axes').onclick = () => { view.axes = !view.axes; syncView(); touch(); };
 $('sw-backdrop').onclick = () => { view.backdrop = !view.backdrop; syncView(); touch(); };
 $('b-view-reset').onclick = () => { Object.assign(cam, DEFAULT_CAM); refreshFields(); touch(); };
 $('scene-name').addEventListener('input', e => { scene.name = e.target.value; });
@@ -2196,7 +2235,7 @@ $('scene-name').addEventListener('keydown', e => { if (e.key === 'Enter') e.targ
 
 function loop() {
   heldKeys();
-  if (dirty) { dirty = false; renderFrame(true); probeDirty = true; }
+  if (dirty) { dirty = false; renderFrame(true); drawAxes(camera()); probeDirty = true; }
   if (probeDirty) updateValueScale();
   requestAnimationFrame(loop);
 }
