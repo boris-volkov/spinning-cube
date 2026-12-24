@@ -1592,12 +1592,15 @@ function drawScreenGrid() {
 // A sheet of paper over the view with a rectangle cut out of it. The window is
 // stored from the middle of the view in units of its height, as the camera
 // scales, so it keeps framing the same thing when the browser is resized.
-Object.assign(view, { framed: false, frame: null, paper: '#F4F1EA' });
+Object.assign(view, { framed: false, frame: null, paper: '#777777' });
+// Middle grey, 5 on the value scale, comes first because a white surround makes
+// tones look darker than they are and a dark one makes them look lighter.
 const PAPER_COLORS = [
-  { name: 'White paper', color: '#F4F1EA' },
   { name: 'Middle grey', color: '#777777' },
-  { name: 'Black', color: '#1B1916' },
+  { name: 'Very dark', color: '#1B1916' },
+  { name: 'White', color: '#F5F2EB' },
 ];
+const OLD_PAPER = '#F4F1EA';               // the white that setups saved by default before grey
 const FRAME_MIN = 16;                      // smallest window side, in CSS px
 let drawingFrame = false;                  // waiting for a new window to be dragged out
 // The window in CSS px, kept on the stage, or null when there is no paper up.
@@ -1836,6 +1839,7 @@ function loadSetup() {
     const d = JSON.parse(localStorage.getItem(STORE) || 'null');
     if (!d || !d.scene || !Array.isArray(d.scene.objects)) return;
     scene = d.scene; Object.assign(cam, d.cam || {}); Object.assign(view, d.view || {});
+    if (view.paper === OLD_PAPER) view.paper = PAPER_COLORS[0].color;
     for (const o of scene.objects) if (!RAW[o.kind]) o.kind = 'cube';
   } catch (err) { /* a broken save is ignored */ }
 }
